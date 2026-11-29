@@ -7,8 +7,10 @@ Use the release installer to create the cluster configuration with
 service CIDR. Create the installer manifests, then add the operator CRD,
 namespace, service account, RBAC, Deployment and `AntreaInstall` from the
 OpenShift deployment archive before creating ignition configuration.
-Include the bootstrap SCC and credential RBAC in
-[`deploy/openshift/core_scc.yaml`](../deploy/openshift/core_scc.yaml).
+Include all files from [`deploy/openshift`](../deploy/openshift), including the
+SCC and credential Roles and RoleBindings. Keep one Kubernetes object per
+bootstrap manifest file because the OpenShift bootstrap loader reads only the
+first YAML document in each file.
 Create any external IPsec credential in the selected core namespace by
 the time the operator reads it.
 
@@ -19,6 +21,11 @@ core namespace needs Pod Security admission compatible with those
 workloads as well as the role bindings. The shipped agent DaemonSet runs
 on eligible Linux nodes, including tainted control-plane nodes. The
 controller can also schedule on the control plane during bootstrap.
+
+Configure admission webhooks that depend on cluster networking and fail
+closed to exclude the `antrea-operator` namespace and the selected core
+namespace. An unavailable webhook that matches these Pods can block the
+operator or CNI from restoring networking.
 
 Use `AntreaInstall/antrea-install` in `antrea-operator` with
 `spec.antreaPlatform: openshift`. The operator waits for
