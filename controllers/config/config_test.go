@@ -16,6 +16,7 @@ import (
 	"github.com/openshift/cluster-network-operator/pkg/render"
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 
 	operatorv1 "antrea.io/antrea-operator/api/v1"
 	operatortypes "antrea.io/antrea-operator/controllers/types"
@@ -160,6 +161,8 @@ func TestRenderOc(t *testing.T) {
 	clusterConfig := mockClusterConfig.DeepCopy()
 	operConfig := mockOperConfig.DeepCopy()
 	operatorNetwork := mockOperatorNetwork.DeepCopy()
+	operatorNetwork.Spec.DeployKubeProxy = ptr.To(true)
+	operConfig.Spec.AntreaAgentConfig = "antreaProxy:\n  enable: true\n  proxyAll: true\n"
 	err := oc.FillConfigs(clusterConfig, operConfig)
 	g.Expect(err).ShouldNot(HaveOccurred())
 	renderData, err := oc.GenerateRenderData(operatorNetwork, operConfig)
@@ -167,11 +170,14 @@ func TestRenderOc(t *testing.T) {
 	objs, err := render.RenderDir("../../antrea-manifest", renderData)
 	g.Expect(err).ShouldNot(HaveOccurred())
 
+	foundAgentConfig := false
 	for _, obj := range objs {
 		if obj.GetKind() == "ConfigMap" && obj.GetNamespace() == "kube-system" && obj.GetName() == "antrea-config" {
+			foundAgentConfig = true
 			var data map[string]interface{}
 			data = obj.Object["data"].(map[string]interface{})
 			g.Expect(data[operatortypes.AntreaAgentConfigOption]).Should(Equal(operConfig.Spec.AntreaAgentConfig))
+			g.Expect(data[operatortypes.AntreaAgentConfigOption]).Should(ContainSubstring("proxyAll: true"))
 			g.Expect(data[operatortypes.AntreaCNIConfigOption]).Should(Equal(operConfig.Spec.AntreaCNIConfig))
 			g.Expect(data[operatortypes.AntreaControllerConfigOption]).Should(Equal(operConfig.Spec.AntreaControllerConfig))
 		} else if obj.GetKind() == "Deployment" && obj.GetNamespace() == "kube-system" && obj.GetName() == "antrea-controller" {
@@ -187,6 +193,7 @@ func TestRenderOc(t *testing.T) {
 			g.Expect(antreaDaemonSet.Annotations["release.openshift.io/version"]).Should(Equal(version.GetVersion()))
 		}
 	}
+	g.Expect(foundAgentConfig).Should(BeTrue())
 }
 
 func TestRenderK8s(t *testing.T) {

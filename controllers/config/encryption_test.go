@@ -39,7 +39,9 @@ func TestOpenShiftEncryptionIntent(t *testing.T) {
 		{name: "malformed PSK", top: "ipsec", psk: "invalid\nkey", errorText: "without control characters"},
 		{name: "duplicate modes", agent: "trafficEncryptionMode: ipsec\ntrafficEncryptionMode: none\n", errorText: "already set"},
 		{name: "noEncap needs AntreaProxy", agent: "trafficEncapMode: noEncap\nantreaProxy:\n  enable: false\n", errorText: "requires AntreaProxy"},
-		{name: "kube proxy conflict", agent: "antreaProxy:\n  proxyAll: true\n", errorText: "must be false"},
+		{name: "proxyAll with AntreaProxy disabled", agent: "antreaProxy:\n  enable: false\n  proxyAll: true\n", errorText: "proxyAll requires AntreaProxy"},
+		{name: "proxyAll with AntreaProxy feature gate disabled", agent: "featureGates:\n  AntreaProxy: false\nantreaProxy:\n  proxyAll: true\n", errorText: "proxyAll requires AntreaProxy"},
+		{name: "invalid proxyAll", agent: "antreaProxy:\n  proxyAll: invalid\n", errorText: "proxyAll must be a boolean"},
 		{name: "primary CNI", agent: "trafficEncapMode: networkPolicyOnly\n", errorText: "primary Antrea CNI"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -189,8 +189,8 @@ func validateOpenShiftProxy(values map[string]interface{}, encap string, require
 	if err != nil {
 		return err
 	}
-	if all {
-		return fmt.Errorf("antreaProxy.proxyAll must be false when OpenShift CNO runs kube-proxy")
+	if all && !(gate && enable) {
+		return fmt.Errorf("antreaProxy.proxyAll requires AntreaProxy to be enabled")
 	}
 	return nil
 }
