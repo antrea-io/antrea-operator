@@ -105,13 +105,50 @@ kind: RoleBinding
 metadata: {name: flow-aggregator-cluster-identity, namespace: {{printf "%q" .AntreaNamespace}}}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: antrea-cluster-identity-reader}
 subjects: [{kind: ServiceAccount, name: flow-aggregator, namespace: {{printf "%q" .AntreaNamespace}}}]
+{{- if .EnableFlowStreamService }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: antrea-operator-flow-viewer
+  labels: {rbac.authorization.k8s.io/aggregate-to-admin: "true"}
+rules:
+- apiGroups: [observability.antrea.io]
+  resources: [flows]
+  verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: antrea-operator-flow-identity-viewer
+  labels: {rbac.authorization.k8s.io/aggregate-to-view: "true"}
+rules:
+- apiGroups: [observability.antrea.io]
+  resources: [flows/identity]
+  verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: flow-aggregator-flow-viewer}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: antrea-operator-flow-viewer}
+subjects: [{kind: ServiceAccount, name: flow-aggregator, namespace: {{printf "%q" .AntreaNamespace}}}]
+{{- end }}
 ---
 apiVersion: v1
 kind: Service
-metadata: {name: flow-aggregator, namespace: {{printf "%q" .AntreaNamespace}}}
+metadata:
+  name: flow-aggregator
+  namespace: {{printf "%q" .AntreaNamespace}}
+  {{- if .EnableFlowStreamService }}
+  labels: {observability.antrea.io/flow-stream-service: "true"}
+  {{- end }}
 spec:
   selector: {operator.antrea.io/component: flow-aggregator}
-  ports: [{name: grpc, port: 14739, targetPort: grpc, protocol: TCP}]
+  ports:
+  - {name: grpc, port: 14739, targetPort: grpc, protocol: TCP}
+  {{- if .EnableFlowStreamService }}
+  - {name: flowstream-grpc, port: 14740, targetPort: flowstream-grpc, protocol: TCP}
+  {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -139,13 +176,28 @@ spec:
         securityContext:
           allowPrivilegeEscalation: false
           capabilities: {drop: [ALL]}
-        ports: [{name: grpc, containerPort: 14739, protocol: TCP}]
+        ports:
+        - {name: grpc, containerPort: 14739, protocol: TCP}
+        {{- if .EnableFlowStreamService }}
+        - {name: flowstream-grpc, containerPort: 14740, protocol: TCP}
+        - {name: api, containerPort: 10348, protocol: TCP}
+        readinessProbe:
+          httpGet: {path: /readyz, port: api, scheme: HTTPS}
+          initialDelaySeconds: 5
+          timeoutSeconds: 5
+        livenessProbe:
+          httpGet: {path: /livez, port: api, scheme: HTTPS}
+          initialDelaySeconds: 5
+          timeoutSeconds: 5
+          failureThreshold: 5
+        {{- else }}
         readinessProbe:
           tcpSocket: {port: grpc}
+        {{- end }}
         env:
         - name: POD_NAME
           valueFrom: {fieldRef: {fieldPath: metadata.name}}
-        - name: ANTREA_CLUSTER_IDENTITY_NAMESPACE
+        - name: ANTREA_NAMESPACE
           value: {{printf "%q" .AntreaNamespace}}
         - name: POD_NAMESPACE
           valueFrom: {fieldRef: {fieldPath: metadata.namespace}}

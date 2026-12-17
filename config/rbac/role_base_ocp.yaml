@@ -81,3 +81,10 @@ rules:
   resources: [flowexporterdestinations]
   resourceNames: [operator-flow-aggregator]
   verbs: [patch, delete]
+# Kubernetes requires the operator to hold the rules it grants to flow viewers.
+- apiGroups: [observability.antrea.io]
+  resources: [flows]
+  verbs: [list, watch]
+- apiGroups: [observability.antrea.io]
+  resources: [flows/identity]
+  verbs: [get]

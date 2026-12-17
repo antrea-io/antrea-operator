@@ -18,8 +18,11 @@ type FlowAggregatorSpec struct {
 	// Mode defaults to Aggregate. Proxy forwards individual agent observations.
 	// +kubebuilder:validation:Enum=Aggregate;Proxy
 	Mode string `json:"mode,omitempty"`
-	// CollectorAddress is an external IPFIX-over-TCP receiver (IPv4 or DNS host:port).
+	// CollectorAddress enables IPFIX export to an external TCP receiver (IPv4 or DNS host:port).
+	// It is required unless EnableFlowStreamService is true.
 	CollectorAddress string `json:"collectorAddress,omitempty"`
+	// EnableFlowStreamService exposes authenticated flow streaming in Aggregate mode.
+	EnableFlowStreamService bool `json:"enableFlowStreamService,omitempty"`
 	// PodLabels includes endpoint Pod labels in exported records.
 	PodLabels bool `json:"podLabels,omitempty"`
 	// Image overrides the distribution's Flow Aggregator image.

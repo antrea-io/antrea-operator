@@ -71,9 +71,14 @@ spec:
                   on OpenShift.
                 properties:
                   collectorAddress:
-                    description: CollectorAddress is an external IPFIX-over-TCP receiver
-                      (IPv4 or DNS host:port).
+                    description: |-
+                      CollectorAddress enables IPFIX export to an external TCP receiver (IPv4 or DNS host:port).
+                      It is required unless EnableFlowStreamService is true.
                     type: string
+                  enableFlowStreamService:
+                    description: EnableFlowStreamService exposes authenticated flow
+                      streaming in Aggregate mode.
+                    type: boolean
                   enabled:
                     description: Enabled deploys the aggregator and configures dynamic
                       export from the agents.

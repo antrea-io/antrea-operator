@@ -64,7 +64,7 @@ func TestFlowPartialApplyOwnershipAndCleanup(t *testing.T) {
 	for _, ref := range refs {
 		status.FlowResources[ref] = true
 	}
-	spec := operatorv1.FlowAggregatorSpec{Enabled: true, Image: "fa:test", CollectorAddress: "192.0.2.1:4739"}
+	spec := operatorv1.FlowAggregatorSpec{Enabled: true, Image: "fa:test", CollectorAddress: "192.0.2.1:4739", EnableFlowStreamService: true}
 	objs, err := flow.Render(&spec, ns, map[string]interface{}{types.AntreaAgentConfigRenderKey: "{}"})
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +72,21 @@ func TestFlowPartialApplyOwnershipAndCleanup(t *testing.T) {
 	owner := metav1.OwnerReference{APIVersion: "config.openshift.io/v1", Kind: "Network", Name: "cluster", UID: "network-uid", Controller: ptr.To(true)}
 	for _, obj := range objs {
 		obj.SetOwnerReferences([]metav1.OwnerReference{owner})
-		obj.SetLabels(map[string]string{flow.ComponentLabel: flow.Name, statusmanager.OperandLabel: statusmanager.CoreOperand})
+		labels := obj.GetLabels()
+		labels[statusmanager.OperandLabel] = statusmanager.CoreOperand
+		obj.SetLabels(labels)
+	}
+	customer := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": flow.DestinationGVK.GroupVersion().String(),
+		"kind":       flow.DestinationGVK.Kind,
+		"spec": map[string]interface{}{
+			"address": "customer-flow/flow-aggregator:14739",
+		},
+	}}
+	customer.SetName("customer-export")
+	customer.SetUID("customer-destination")
+	if err := c.Create(ctx, customer); err != nil {
+		t.Fatal(err)
 	}
 	// A retained reference to flow credentials in a prior core namespace
 	// belongs to the migration owner's explicit handover.
@@ -83,7 +97,10 @@ func TestFlowPartialApplyOwnershipAndCleanup(t *testing.T) {
 	if err := c.Get(ctx, client.ObjectKey{Name: "antrea"}, co); err != nil {
 		t.Fatal(err)
 	}
-	co.Status.RelatedObjects = []configv1.ObjectReference{{Resource: "secrets", Name: old.Name, Namespace: old.Namespace}}
+	co.Status.RelatedObjects = []configv1.ObjectReference{
+		{Resource: "secrets", Name: old.Name, Namespace: old.Namespace},
+		{Group: flow.DestinationGVK.Group, Resource: "flowexporterdestinations", Name: customer.GetName()},
+	}
 	if err := c.Status().Update(ctx, co); err != nil {
 		t.Fatal(err)
 	}
@@ -174,6 +191,11 @@ func TestFlowPartialApplyOwnershipAndCleanup(t *testing.T) {
 		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj.DeepCopy()); !apierrors.IsNotFound(err) {
 			t.Fatalf("left %s %s: %v", obj.GetKind(), obj.GetName(), err)
 		}
+	}
+	live := customer.DeepCopy()
+	if err := c.Get(ctx, client.ObjectKeyFromObject(customer), live); err != nil ||
+		live.GetUID() != customer.GetUID() || live.GetResourceVersion() != customer.GetResourceVersion() {
+		t.Fatalf("customer destination changed during cleanup: %v", err)
 	}
 	// A replacement can retain labels from an earlier Network owner.
 	replaced := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, Labels: map[string]string{flow.ComponentLabel: flow.Name, statusmanager.OperandLabel: statusmanager.CoreOperand}}}
@@ -335,6 +357,15 @@ func TestFlowRevisionsAndDeclaredCoreInventory(t *testing.T) {
 	restored, _, err := observe(false)
 	if err != nil || restored != off {
 		t.Fatalf("disable: %s %v", restored, err)
+	}
+	raw.Spec.AntreaAgentConfig = "featureGates:\n  Egress: true\n  FlowExporter: true\n"
+	userEnabled, _, err := observe(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userRestored, _, err := observe(false)
+	if err != nil || userRestored != userEnabled {
+		t.Fatalf("disable changed the user-enabled exporter: %s %s %v", userEnabled, userRestored, err)
 	}
 	raw.Spec.IPsecPSKSecretName = "flow-aggregator-client-tls"
 	if _, _, err := observe(true); err == nil {

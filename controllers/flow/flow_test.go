@@ -44,11 +44,21 @@ func TestLifecycleRender(t *testing.T) {
 		return values[types.AntreaAgentConfigRenderKey].(string), out
 	}
 	var previousHash string
-	for _, mode := range []string{"Aggregate", "Proxy", "Aggregate"} {
+	for _, profile := range []struct {
+		mode, collector string
+		stream          bool
+	}{
+		{"Aggregate", "receiver-a.example:4739", false},
+		{"Proxy", "receiver-b.example:4739", false},
+		{"Aggregate", "receiver-b.example:4739", true},
+		{"Aggregate", "", true},
+		{"Aggregate", "receiver-b.example:4739", false},
+	} {
+		spec.Mode = profile.mode
+		spec.CollectorAddress = profile.collector
+		spec.EnableFlowStreamService = profile.stream
+		spec.PodLabels = profile.stream
 		if previousHash != "" {
-			spec.Mode = mode
-			spec.PodLabels = !spec.PodLabels
-			spec.CollectorAddress = "receiver-b.example:4739"
 			spec.Image = "registry.test/flow:override"
 		}
 		agent, objs := render()
@@ -63,8 +73,11 @@ func TestLifecycleRender(t *testing.T) {
 			t.Fatal(agent)
 		}
 		refs, err := OwnedResources(ns)
-		if err != nil || len(objs) != len(refs) {
-			t.Fatal("untracked optional resource")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if profile.stream && len(objs) != len(refs) || !profile.stream && len(objs)+3 != len(refs) {
+			t.Fatalf("unexpected owned inventory for %+v: %d rendered, %d tracked", profile, len(objs), len(refs))
 		}
 		dest := objs["FlowExporterDestination/operator-flow-aggregator"].Object
 		for _, key := range []string{"caConfigMap", "clientSecret"} {
@@ -85,8 +98,12 @@ func TestLifecycleRender(t *testing.T) {
 			t.Fatal(err)
 		}
 		address, _, _ := unstructured.NestedString(cfg, "flowCollector", "address")
+		ipfix, ipfixSet, _ := unstructured.NestedBool(cfg, "flowCollector", "enable")
+		stream, streamSet, _ := unstructured.NestedBool(cfg, "flowStreamService", "enable")
 		labels, _, _ := unstructured.NestedBool(cfg, "recordContents", "podLabels")
-		if cfg["mode"] != mode || cfg["aggregatorTransportProtocol"] != "none" || address != spec.CollectorAddress || labels != spec.PodLabels {
+		if cfg["mode"] != profile.mode || cfg["aggregatorTransportProtocol"] != "none" ||
+			!ipfixSet || ipfix != (profile.collector != "") || address != profile.collector ||
+			!streamSet || stream != profile.stream || labels != spec.PodLabels {
 			t.Fatal(cfg)
 		}
 		dep := appsv1.Deployment{}
@@ -99,7 +116,7 @@ func TestLifecycleRender(t *testing.T) {
 		previousHash = hash
 		container := tpl.Spec.Containers[0]
 		if !slices.ContainsFunc(container.Env, func(env corev1.EnvVar) bool {
-			return env.Name == "ANTREA_CLUSTER_IDENTITY_NAMESPACE" && env.Value == ns && env.ValueFrom == nil
+			return env.Name == "ANTREA_NAMESPACE" && env.Value == ns && env.ValueFrom == nil
 		}) {
 			t.Fatalf("missing cluster identity namespace %q in %v", ns, container.Env)
 		}
@@ -109,13 +126,42 @@ func TestLifecycleRender(t *testing.T) {
 		if spec.Image != "" && container.Image != spec.Image {
 			t.Fatal(container.Image)
 		}
-		if container.ReadinessProbe.TCPSocket.Port.StrVal != "grpc" || container.Ports[0].ContainerPort != 14739 || tpl.Spec.ServiceAccountName != Name {
+		if container.Ports[0].ContainerPort != 14739 || tpl.Spec.ServiceAccountName != Name {
 			t.Fatal(container)
 		}
 		var svc corev1.Service
 		convert(t, objs["Service/flow-aggregator"], &svc)
 		if svc.Spec.Ports[0].Port != 14739 || svc.Spec.Selector[ComponentLabel] != tpl.Labels[ComponentLabel] {
 			t.Fatal(svc.Spec)
+		}
+		const discoveryLabel = "observability.antrea.io/flow-stream-service"
+		viewer := objs["ClusterRole/antrea-operator-flow-viewer"]
+		identityViewer := objs["ClusterRole/antrea-operator-flow-identity-viewer"]
+		binding := objs["ClusterRoleBinding/flow-aggregator-flow-viewer"]
+		if profile.stream {
+			if svc.Labels[discoveryLabel] != "true" || len(svc.Spec.Ports) != 2 || svc.Spec.Ports[1].Port != 14740 ||
+				len(container.Ports) != 3 || container.Ports[1].ContainerPort != 14740 || container.Ports[2].ContainerPort != 10348 ||
+				container.ReadinessProbe.HTTPGet == nil || container.ReadinessProbe.HTTPGet.Path != "/readyz" ||
+				container.LivenessProbe == nil || container.LivenessProbe.HTTPGet == nil || container.LivenessProbe.HTTPGet.Path != "/livez" {
+				t.Fatalf("incomplete streaming endpoints: service=%+v container=%+v", svc.Spec, container)
+			}
+			var viewerRole, identityRole rbacv1.ClusterRole
+			var viewerBinding rbacv1.ClusterRoleBinding
+			convert(t, viewer, &viewerRole)
+			convert(t, identityViewer, &identityRole)
+			convert(t, binding, &viewerBinding)
+			if viewerRole.Labels["rbac.authorization.k8s.io/aggregate-to-admin"] != "true" ||
+				!reflect.DeepEqual(viewerRole.Rules, []rbacv1.PolicyRule{{APIGroups: []string{"observability.antrea.io"}, Resources: []string{"flows"}, Verbs: []string{"list", "watch"}}}) ||
+				identityRole.Labels["rbac.authorization.k8s.io/aggregate-to-view"] != "true" ||
+				!reflect.DeepEqual(identityRole.Rules, []rbacv1.PolicyRule{{APIGroups: []string{"observability.antrea.io"}, Resources: []string{"flows/identity"}, Verbs: []string{"get"}}}) ||
+				viewerBinding.RoleRef.Name != viewer.GetName() ||
+				!reflect.DeepEqual(viewerBinding.Subjects, []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: ns, Name: Name}}) {
+				t.Fatal("incomplete streaming RBAC")
+			}
+		} else if svc.Labels[discoveryLabel] != "" || len(svc.Spec.Ports) != 1 || len(container.Ports) != 1 ||
+			container.ReadinessProbe.TCPSocket == nil || container.ReadinessProbe.TCPSocket.Port.StrVal != "grpc" ||
+			viewer != nil || identityViewer != nil || binding != nil {
+			t.Fatal("IPFIX-only profile unexpectedly includes streaming resources")
 		}
 		for _, name := range []string{"flow-aggregator-ca-tls", "flow-aggregator-client-tls"} {
 			if _, ok := objs["Secret/"+name].Object["data"]; ok {
@@ -153,7 +199,12 @@ func TestInvalidSettingsAndStaticExporter(t *testing.T) {
 			t.Errorf("accepted address %q", address)
 		}
 	}
-	for _, s := range []operatorv1.FlowAggregatorSpec{{Enabled: true, CollectorAddress: "a:4"}, {Enabled: true, Image: "fa:test", CollectorAddress: "a:4", Mode: "invalid"}} {
+	for _, s := range []operatorv1.FlowAggregatorSpec{
+		{Enabled: true, CollectorAddress: "a:4"},
+		{Enabled: true, Image: "fa:test", CollectorAddress: "a:4", Mode: "invalid"},
+		{Enabled: true, Image: "fa:test", CollectorAddress: "a:4", Mode: "Proxy", EnableFlowStreamService: true},
+		{Enabled: true, Image: "fa:test", CollectorAddress: "bad-address", EnableFlowStreamService: true},
+	} {
 		if _, err := Render(&s, "core", map[string]interface{}{types.AntreaAgentConfigRenderKey: "{}"}); err == nil {
 			t.Errorf("accepted %+v", s)
 		}

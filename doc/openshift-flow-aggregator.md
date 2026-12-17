@@ -2,9 +2,9 @@
 
 Set `spec.flowAggregator` on the shared namespaced `AntreaInstall`. The
 upstream and historical commercial GVK is `operator.antrea.vmware.com/v1`.
-M03 must ship this additive schema in the commercial CRD. Omitting the
-field preserves the existing installation's agent configuration. A minimal
-enabled specification, with a distribution-supplied image, is shown below.
+The commercial deployment bundle includes this schema. Omitting the field
+preserves the existing installation's agent configuration. For example, an
+Aggregate instance with a distribution-supplied image can serve both outputs.
 
 ```yaml
 spec:
@@ -12,14 +12,20 @@ spec:
     enabled: true
     mode: Aggregate
     collectorAddress: collector.monitoring.svc:4739
+    enableFlowStreamService: true
     podLabels: false
 ```
 
-`Aggregate` is the default mode. `Proxy` sends individual agent observations.
-Both export IPFIX over TCP to the specified IPv4 or DNS host and port. The
-receiver must accept plaintext TCP from the aggregator and decode Antrea's
-enterprise information elements. This profile uses Kubernetes names. The
-`podLabels` field controls enrichment in both modes. The consumer may set
+`Aggregate` is the default mode and correlates agent observations. `Proxy`
+sends individual observations. In either mode, `collectorAddress` enables
+IPFIX over plaintext TCP to the specified IPv4 or DNS host and port. The
+receiver must decode Antrea's enterprise information elements. In Aggregate
+mode, `enableFlowStreamService` enables authenticated streaming on port
+14740. Omit `collectorAddress` for streaming only. An enabled aggregator
+requires at least one output. Proxy mode requires an IPFIX collector.
+
+Both modes include Kubernetes names. The `podLabels` field controls
+enrichment. The consumer may set
 `FlowAggregatorImage` in `ResourceBundle.Configure`. An explicit
 `spec.flowAggregator.image` takes precedence. Enablement requires an image.
 
@@ -32,14 +38,18 @@ for server authentication, and CA/client credentials in that namespace.
 The agent uses gRPC with mutual TLS. Its static export configuration and
 any other dynamic destinations retain their values. Setting `enabled: false`
 or removing the flow setting restores the requested raw agent configuration
-and removes only the managed destination and its owned resources. Other
-independently configured export paths can continue sending records.
+and removes only the managed destination and its owned resources. To keep
+customer-managed destinations active while the managed aggregator is disabled,
+set `featureGates.FlowExporter: true` in the user agent configuration. Install
+each additional aggregator in its own namespace with a separate
+`FlowExporterDestination` and credentials. Use the same `ANTREA_NAMESPACE`
+as the managed instance so both resolve the controller's cluster identity.
 
 The OpenShift namespace is selected once at startup by U03. Use
 `flow.OwnedResources(namespace)` from
 `antrea.io/antrea-operator/controllers/flow` when building the custom
 `ResourceBundle.OwnedResources`. The binary embeds the flow templates.
-Include the 2.7-compatible `flowexporterdestinations.crd.antrea.io` CRD
+Include the matching `flowexporterdestinations.crd.antrea.io` CRD
 and `antrea-cluster-identity-reader` ClusterRole in the generated core
 bundle. The standalone OpenShift renderer supplies the baseline CRD if
 absent and preserves an existing schema. The shared CRD remains installed when the aggregator is disabled,
@@ -55,6 +65,14 @@ Deletes carry the observed UID and resource version.
 | Core namespace | ServiceAccount, Service and Deployment `flow-aggregator`. ConfigMaps `flow-aggregator-config` and `flow-aggregator-ca`. Secrets `flow-aggregator-ca-tls` and `flow-aggregator-client-tls`. Roles and RoleBindings `flow-aggregator-certificates` and `flow-aggregator-agent`. RoleBinding `flow-aggregator-cluster-identity`. |
 | kube-system | RoleBinding `flow-aggregator-authentication-reader` to the existing API server authentication reader. |
 | Cluster | ClusterRoles and ClusterRoleBindings `flow-aggregator` and `flow-aggregator-agent`. ClusterRoleBinding `flow-aggregator-auth-delegator`. FlowExporterDestination `operator-flow-aggregator`. |
+| Cluster, streaming enabled | ClusterRoles `antrea-operator-flow-viewer` and `antrea-operator-flow-identity-viewer`. ClusterRoleBinding `flow-aggregator-flow-viewer` for the managed Pod's ServiceAccount. |
+
+Bind `antrea-operator-flow-viewer` in a namespace for namespace-scoped flow
+access or cluster-wide for cluster-wide access. The viewer roles also
+aggregate into the built-in `admin` and `view` roles, respectively. The
+managed roles are specific to the operator and are retired with its streaming
+configuration. A separately managed streaming aggregator can install and
+use the upstream chart's viewer roles.
 
 The operator creates credential objects with owner metadata and no data.
 The provider writes the CA ConfigMap and the two Secret key pairs under
@@ -68,11 +86,14 @@ the ClusterOperator inventory alone cannot authorize its takeover.
 
 ## Rollout and status
 
-Changing mode, labels or receiver changes the aggregator Pod template. One
+Changing mode, outputs, labels or receiver changes the aggregator Pod template. One
 replica uses a Recreate strategy so Aggregate mode has a single active
 correlator. The config is mounted at
-`/etc/flow-aggregator/flow-aggregator.conf`. A TCP readiness probe checks
-the gRPC listener on 14739. The Deployment uses the image entry point,
+`/etc/flow-aggregator/flow-aggregator.conf`. For IPFIX-only profiles, a TCP
+readiness probe checks the agent gRPC listener on 14739. With streaming
+enabled, the Pod's HTTPS `/readyz` and `/livez` checks include stream health,
+and the Service advertises `observability.antrea.io/flow-stream-service=true`
+for `antctl observe` discovery. The Deployment uses the image entry point,
 stderr logging, the assigned non-root UID, and a writable emptyDir at
 `/var/run/antrea/apiserver` for the loopback token. A Pod loss triggers
 Deployment replacement. The install reconciler also repairs missing
@@ -97,18 +118,13 @@ healthy while an external receiver is unreachable.
 - **A11 and A22.** Supply the immutable 2.8 Linux amd64 UBI image and
   exercise the entry point, restricted SCC, writable loopback token,
   provider certificate updates, listener, SAN and receiver on OpenShift.
-  Verify the agent supports the dynamic destination CRD. The pinned 2.7
-  startup function `pkg/flowaggregator/cluster_uuid.go:GetClusterUUID`
-  reads only `kube-system/antrea-cluster-identity` and exits after a failed
-  lookup. The controller allocates cluster identity in its Pod namespace.
-  A relocated core requires a binary that reads the selected namespace,
-  before it can pass readiness or deliver records. The operator binds the
-  reader in the selected core namespace. It leaves cluster identity with
-  its allocating controller. The default core namespace matches the 2.7
-  behavior.
+  Verify the agent supports the dynamic destination CRD and the 2.8
+  aggregator reads the controller's cluster identity using the rendered
+  `ANTREA_NAMESPACE`. The identity ConfigMap belongs to the controller.
 - **A23 and A19.** Use an independently queryable Antrea-aware IPFIX TCP
-  collector in both modes. F3 can toggle `podLabels`, F4 can change
-  `collectorAddress`, and F6 can change mode in place. Compare
+  collector in both modes. Verify streaming on its own and alongside IPFIX,
+  and exercise a customer-managed Proxy instance while the managed
+  Aggregate instance streams. Compare
   `clusterId` with the controller-allocated identity. For Proxy, baseline
   agents derive the original observation domain using FNV-1 (32 bit) over
   the node name. The original exporter address is the observed gRPC peer
@@ -135,11 +151,5 @@ healthy while an external receiver is unreachable.
   EndpointSlices. Live record delivery and commercial archive validation
   remain release checks.
 
-Both rendered configurations passed the actual baseline `options.LoadConfig` parser in a local offline check. It selected TCP/IPFIX and the expected 60s/90s aggregate timeouts.
-
-Baseline source is Antrea commercial commit
-`592a14c1f29265b1ba37e369c076e6b16e42317b`, specifically
-`build/charts/flow-aggregator`, `pkg/agent/flowexporter/exporter.go`,
-`pkg/flowaggregator/certificate/provider.go`,
-`pkg/flowaggregator/collector/grpc.go`, and
-`test/e2e/flowaggregator_test.go`.
+The reference implementation is Antrea 2.8's Flow Aggregator chart,
+`pkg/flowaggregator`, and `test/e2e/antctlobserve_test.go`.

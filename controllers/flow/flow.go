@@ -52,6 +52,7 @@ var manifest = template.Must(template.New("flow").Parse(resources))
 type settings struct {
 	operatorv1.FlowAggregatorSpec
 	AntreaNamespace string
+	IPFIXEnabled    bool
 	Config          string
 	ConfigHash      string
 }
@@ -60,7 +61,7 @@ func Render(spec *operatorv1.FlowAggregatorSpec, namespace string, values map[st
 	if spec == nil || !spec.Enabled {
 		return nil, nil
 	}
-	opts := settings{FlowAggregatorSpec: *spec, AntreaNamespace: namespace}
+	opts := settings{FlowAggregatorSpec: *spec, AntreaNamespace: namespace, IPFIXEnabled: spec.CollectorAddress != ""}
 	if opts.Image == "" {
 		opts.Image, _ = values[ImageKey].(string)
 	}
@@ -73,14 +74,22 @@ func Render(spec *operatorv1.FlowAggregatorSpec, namespace string, values map[st
 	if opts.Mode != "Aggregate" && opts.Mode != "Proxy" {
 		return nil, fmt.Errorf("unsupported Flow Aggregator mode %q", opts.Mode)
 	}
-	host, port, err := net.SplitHostPort(opts.CollectorAddress)
-	n, portErr := strconv.ParseUint(port, 10, 16)
-	if err != nil || portErr != nil || n == 0 || len(validation.IsDNS1123Subdomain(host)) != 0 {
-		return nil, fmt.Errorf("flowAggregator.collectorAddress must specify an IPv4 or DNS host and TCP port")
+	if opts.Mode == "Proxy" && opts.EnableFlowStreamService {
+		return nil, fmt.Errorf("flowAggregator.enableFlowStreamService requires Aggregate mode")
 	}
-	// IsDNS1123Subdomain accepts strings composed only of dots and digits.
-	if strings.Trim(host, ".0123456789") == "" && net.ParseIP(host).To4() == nil {
-		return nil, fmt.Errorf("invalid IPv4 collector address %q", host)
+	if !opts.IPFIXEnabled && !opts.EnableFlowStreamService {
+		return nil, fmt.Errorf("an enabled Flow Aggregator requires flowAggregator.collectorAddress or flowAggregator.enableFlowStreamService")
+	}
+	if opts.IPFIXEnabled {
+		host, port, err := net.SplitHostPort(opts.CollectorAddress)
+		n, portErr := strconv.ParseUint(port, 10, 16)
+		if err != nil || portErr != nil || n == 0 || len(validation.IsDNS1123Subdomain(host)) != 0 {
+			return nil, fmt.Errorf("flowAggregator.collectorAddress must specify an IPv4 or DNS host and TCP port")
+		}
+		// IsDNS1123Subdomain accepts strings composed only of dots and digits.
+		if strings.Trim(host, ".0123456789") == "" && net.ParseIP(host).To4() == nil {
+			return nil, fmt.Errorf("invalid IPv4 collector address %q", host)
+		}
 	}
 	var conf bytes.Buffer
 	if err := aggregatorConfig.Execute(&conf, opts); err != nil {
@@ -130,7 +139,12 @@ func objects(s settings) ([]*unstructured.Unstructured, error) {
 			}
 			return nil, err
 		}
-		obj.SetLabels(map[string]string{ComponentLabel: Name})
+		labels := obj.GetLabels()
+		if labels == nil {
+			labels = make(map[string]string)
+		}
+		labels[ComponentLabel] = Name
+		obj.SetLabels(labels)
 		result = append(result, obj)
 	}
 }
@@ -138,7 +152,13 @@ func objects(s settings) ([]*unstructured.Unstructured, error) {
 // OwnedResources returns the complete optional identity set to include in a
 // distribution's ResourceBundle, independent of the current enablement state.
 func OwnedResources(namespace string) ([]configv1.ObjectReference, error) {
-	objs, err := objects(settings{AntreaNamespace: namespace})
+	// Include identities from all output profiles, even when streaming is off.
+	objs, err := objects(settings{
+		AntreaNamespace: namespace,
+		FlowAggregatorSpec: operatorv1.FlowAggregatorSpec{
+			EnableFlowStreamService: true,
+		},
+	})
 	if err != nil {
 		return nil, err
 	}
