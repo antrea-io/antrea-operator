@@ -89,10 +89,10 @@ the ClusterOperator inventory alone cannot authorize its takeover.
 Changing mode, outputs, labels or receiver changes the aggregator Pod template. One
 replica uses a Recreate strategy so Aggregate mode has a single active
 correlator. The config is mounted at
-`/etc/flow-aggregator/flow-aggregator.conf`. For IPFIX-only profiles, a TCP
-readiness probe checks the agent gRPC listener on 14739. With streaming
-enabled, the Pod's HTTPS `/readyz` and `/livez` checks include stream health,
-and the Service advertises `observability.antrea.io/flow-stream-service=true`
+`/etc/flow-aggregator/flow-aggregator.conf`. The Pod uses Antrea 2.8's HTTPS
+`/readyz` and `/livez` checks on its API port in both modes. The checks include
+stream health when streaming is enabled. The Service then advertises
+`observability.antrea.io/flow-stream-service=true`
 for `antctl observe` discovery. The Deployment uses the image entry point,
 stderr logging, the assigned non-root UID, and a writable emptyDir at
 `/var/run/antrea/apiserver` for the loopback token. A Pod loss triggers
@@ -110,7 +110,7 @@ message. Compare `status.coreAppliedGeneration` with the install generation.
 aggregator, and `False/Disabled` follows managed cleanup and agent
 convergence. Invalid configuration, resource collisions and failed writes
 surface in the core Degraded condition. Check the generation and core
-Degraded condition together. Core readiness and the listener probe can be
+Degraded condition together. Core and aggregator readiness can be
 healthy while an external receiver is unreachable.
 
 ## Qualification handoffs

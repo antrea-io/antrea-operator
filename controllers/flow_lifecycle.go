@@ -16,6 +16,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	ktypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/yaml"
@@ -81,7 +83,55 @@ func applyFlowObject(ctx context.Context, c client.Client, obj *unstructured.Uns
 	}
 	obj.SetResourceVersion(current.GetResourceVersion())
 	defer obj.SetResourceVersion("")
+	if obj.GroupVersionKind() == appsv1.SchemeGroupVersion.WithKind("Deployment") && obj.GetName() == flow.Name {
+		patch, err := flowProbeUpgradePatch(current, obj)
+		if err != nil {
+			return err
+		}
+		if patch != nil {
+			return c.Patch(ctx, current, patch, client.FieldOwner(manager))
+		}
+	}
 	return applyExisting()
+}
+
+// Replace the legacy TCP handler in the same update that installs the HTTPS
+// probes and their port. Server-side apply may retain a handler owned by an
+// earlier write, which would leave two handlers on one readiness probe.
+func flowProbeUpgradePatch(current, desired *unstructured.Unstructured) (client.Patch, error) {
+	var deployment appsv1.Deployment
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(current.Object, &deployment); err != nil {
+		return nil, err
+	}
+	for _, container := range deployment.Spec.Template.Spec.Containers {
+		if container.Name != flow.Name || container.ReadinessProbe == nil || container.ReadinessProbe.TCPSocket == nil {
+			continue
+		}
+		patch := desired.DeepCopy()
+		containers, _, err := unstructured.NestedSlice(patch.Object, "spec", "template", "spec", "containers")
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range containers {
+			candidate, ok := item.(map[string]interface{})
+			if !ok || candidate["name"] != flow.Name {
+				continue
+			}
+			if err := unstructured.SetNestedField(candidate, "replace", "readinessProbe", "$patch"); err != nil {
+				return nil, err
+			}
+			if err := unstructured.SetNestedSlice(patch.Object, containers, "spec", "template", "spec", "containers"); err != nil {
+				return nil, err
+			}
+			data, err := patch.MarshalJSON()
+			if err != nil {
+				return nil, err
+			}
+			return client.RawPatch(ktypes.StrategicMergePatchType, data), nil
+		}
+		return nil, fmt.Errorf("missing desired %s container", flow.Name)
+	}
+	return nil, nil
 }
 
 // Check every reserved identity before enabling the agents or granting the

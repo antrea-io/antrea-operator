@@ -13,6 +13,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/yaml"
 
 	operatorv1 "antrea.io/antrea-operator/api/v1"
@@ -129,6 +130,22 @@ func TestLifecycleRender(t *testing.T) {
 		if container.Ports[0].ContainerPort != 14739 || tpl.Spec.ServiceAccountName != Name {
 			t.Fatal(container)
 		}
+		if !slices.ContainsFunc(container.Ports, func(port corev1.ContainerPort) bool {
+			return port.Name == "api" && port.ContainerPort == 10348
+		}) {
+			t.Fatalf("missing probe port in %+v", profile)
+		}
+		for _, check := range []struct {
+			probe *corev1.Probe
+			path  string
+		}{{container.ReadinessProbe, "/readyz"}, {container.LivenessProbe, "/livez"}} {
+			want := corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
+				Path: check.path, Port: intstr.FromString("api"), Scheme: corev1.URISchemeHTTPS,
+			}}
+			if check.probe == nil || !reflect.DeepEqual(check.probe.ProbeHandler, want) {
+				t.Fatalf("incorrect %s probe in %+v: %+v", check.path, profile, check.probe)
+			}
+		}
 		var svc corev1.Service
 		convert(t, objs["Service/flow-aggregator"], &svc)
 		if svc.Spec.Ports[0].Port != 14739 || svc.Spec.Selector[ComponentLabel] != tpl.Labels[ComponentLabel] {
@@ -140,9 +157,7 @@ func TestLifecycleRender(t *testing.T) {
 		binding := objs["ClusterRoleBinding/flow-aggregator-flow-viewer"]
 		if profile.stream {
 			if svc.Labels[discoveryLabel] != "true" || len(svc.Spec.Ports) != 2 || svc.Spec.Ports[1].Port != 14740 ||
-				len(container.Ports) != 3 || container.Ports[1].ContainerPort != 14740 || container.Ports[2].ContainerPort != 10348 ||
-				container.ReadinessProbe.HTTPGet == nil || container.ReadinessProbe.HTTPGet.Path != "/readyz" ||
-				container.LivenessProbe == nil || container.LivenessProbe.HTTPGet == nil || container.LivenessProbe.HTTPGet.Path != "/livez" {
+				len(container.Ports) != 3 || container.Ports[1].ContainerPort != 14740 {
 				t.Fatalf("incomplete streaming endpoints: service=%+v container=%+v", svc.Spec, container)
 			}
 			var viewerRole, identityRole rbacv1.ClusterRole
@@ -158,8 +173,7 @@ func TestLifecycleRender(t *testing.T) {
 				!reflect.DeepEqual(viewerBinding.Subjects, []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: ns, Name: Name}}) {
 				t.Fatal("incomplete streaming RBAC")
 			}
-		} else if svc.Labels[discoveryLabel] != "" || len(svc.Spec.Ports) != 1 || len(container.Ports) != 1 ||
-			container.ReadinessProbe.TCPSocket == nil || container.ReadinessProbe.TCPSocket.Port.StrVal != "grpc" ||
+		} else if svc.Labels[discoveryLabel] != "" || len(svc.Spec.Ports) != 1 || len(container.Ports) != 2 ||
 			viewer != nil || identityViewer != nil || binding != nil {
 			t.Fatal("IPFIX-only profile unexpectedly includes streaming resources")
 		}

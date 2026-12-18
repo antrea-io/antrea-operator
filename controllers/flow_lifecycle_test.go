@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -23,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	ktypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -213,6 +215,71 @@ func TestFlowPartialApplyOwnershipAndCleanup(t *testing.T) {
 	}
 	if err := c.Get(ctx, key, replaced); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFlowDeploymentUpgradesLegacyProbe(t *testing.T) {
+	ctx := context.Background()
+	const manager = "cluster-network-operator/antrea-core"
+	spec := &operatorv1.FlowAggregatorSpec{Enabled: true, Mode: "Proxy", Image: "fa:test", CollectorAddress: "receiver:4739"}
+	objects, err := flow.Render(spec, "core", map[string]interface{}{types.AntreaAgentConfigRenderKey: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := slices.IndexFunc(objects, func(obj *unstructured.Unstructured) bool {
+		return obj.GetKind() == "Deployment" && obj.GetName() == flow.Name
+	})
+	if index < 0 {
+		t.Fatal("missing Flow Aggregator Deployment")
+	}
+	desired := objects[index]
+	desired.SetOwnerReferences([]metav1.OwnerReference{{
+		APIVersion: "config.openshift.io/v1", Kind: "Network", Name: "cluster", UID: "network-uid", Controller: ptr.To(true),
+	}})
+	labels := desired.GetLabels()
+	labels[statusmanager.OperandLabel] = statusmanager.CoreOperand
+	desired.SetLabels(labels)
+	var legacy appsv1.Deployment
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(desired.Object, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	legacy.UID = "existing-aggregator"
+	legacy.Annotations = map[string]string{"keep": "existing annotation"}
+	container := &legacy.Spec.Template.Spec.Containers[0]
+	container.Ports = container.Ports[:1]
+	container.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+		TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromString("grpc")},
+	}}
+	container.LivenessProbe = nil
+	legacy.Spec.Template.Spec.Containers = append(legacy.Spec.Template.Spec.Containers, corev1.Container{Name: "sidecar", Image: "sidecar:test"})
+	c := fake.NewClientBuilder().WithObjects(&legacy).Build()
+	if err := applyFlowObject(ctx, c, desired, manager, func() error {
+		return errors.New("used SSA for the TCP probe upgrade")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var updated appsv1.Deployment
+	if err := c.Get(ctx, client.ObjectKeyFromObject(&legacy), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.UID != legacy.UID || updated.Annotations["keep"] != legacy.Annotations["keep"] {
+		t.Fatalf("upgrade replaced the deployment or lost its annotation: %+v", updated.ObjectMeta)
+	}
+	containers := updated.Spec.Template.Spec.Containers
+	if len(containers) != 2 || containers[0].Name != flow.Name || containers[1].Name != "sidecar" {
+		t.Fatalf("upgrade changed container identities: %+v", containers)
+	}
+	probe := containers[0].ReadinessProbe
+	if probe == nil || probe.TCPSocket != nil || probe.HTTPGet == nil || probe.HTTPGet.Path != "/readyz" ||
+		containers[0].LivenessProbe == nil || len(containers[0].Ports) != 2 {
+		t.Fatalf("upgrade did not replace the legacy probe and install its port: %+v", containers[0])
+	}
+	applied := false
+	if err := applyFlowObject(ctx, c, desired, manager, func() error {
+		applied = true
+		return nil
+	}); err != nil || !applied {
+		t.Fatalf("subsequent reconciliation should use SSA: applied=%t, err=%v", applied, err)
 	}
 }
 

@@ -180,20 +180,21 @@ spec:
         - {name: grpc, containerPort: 14739, protocol: TCP}
         {{- if .EnableFlowStreamService }}
         - {name: flowstream-grpc, containerPort: 14740, protocol: TCP}
+        {{- end }}
         - {name: api, containerPort: 10348, protocol: TCP}
+        # Antrea 2.8 serves these health endpoints in both modes. The
+        # FlowStreamService checks report healthy when streaming is disabled.
         readinessProbe:
           httpGet: {path: /readyz, port: api, scheme: HTTPS}
           initialDelaySeconds: 5
           timeoutSeconds: 5
+          periodSeconds: 10
+          failureThreshold: 5
         livenessProbe:
           httpGet: {path: /livez, port: api, scheme: HTTPS}
-          initialDelaySeconds: 5
           timeoutSeconds: 5
+          periodSeconds: 10
           failureThreshold: 5
-        {{- else }}
-        readinessProbe:
-          tcpSocket: {port: grpc}
-        {{- end }}
         env:
         - name: POD_NAME
           valueFrom: {fieldRef: {fieldPath: metadata.name}}
