@@ -396,7 +396,7 @@ spec:
       compress: true
   antreaCNIConfig: |
     {
-        "cniVersion":"0.3.0",
+        "cniVersion": "1.1.0",
         "name": "antrea",
         "plugins": [
             {
