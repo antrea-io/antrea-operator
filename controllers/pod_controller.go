@@ -17,7 +17,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/go-logr/logr"
 
@@ -35,17 +34,19 @@ var ResyncPeriod = 2 * time.Minute
 
 // PodReconciler reconciles a Pod object
 type PodReconciler struct {
-	Client     cnocient.Client
-	Log        logr.Logger
-	Scheme     *runtime.Scheme
-	Status     *statusmanager.StatusManager
-	SharedInfo *sharedinfo.SharedInfo
+	subcontroller string
+	Client        cnocient.Client
+	Log           logr.Logger
+	Scheme        *runtime.Scheme
+	Status        *statusmanager.StatusManager
+	SharedInfo    *sharedinfo.SharedInfo
 }
 
 func (r *PodReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
+		Named("antrea-core-workloads").
 		For(&appsv1.DaemonSet{}).
-		Watches(&source.Kind{Type: &appsv1.Deployment{}}, &handler.EnqueueRequestForObject{}).
+		Watches(&appsv1.Deployment{}, &handler.EnqueueRequestForObject{}).
 		Complete(r)
 }
 
@@ -54,6 +55,8 @@ func (r *PodReconciler) Reconcile(ctx context.Context, request reconcile.Request
 	reqLogger := r.Log.WithValues("Request.Namespace", request.Namespace, "Request.Name", request.Name)
 	reqLogger.Info("Reconciling pod update")
 
+	r.SharedInfo.Lock()
+	defer r.SharedInfo.Unlock()
 	if !r.isAntreaResource(&request) {
 		return reconcile.Result{}, nil
 	}
@@ -81,8 +84,6 @@ func (r *PodReconciler) isAntreaResource(request *reconcile.Request) bool {
 }
 
 func (r *PodReconciler) recreateResourceIfNotExist(request *reconcile.Request) error {
-	r.SharedInfo.Lock()
-	defer r.SharedInfo.Unlock()
 	var curObject client.Object
 	var objectSpec *uns.Unstructured
 	if request.Name == r.SharedInfo.AntreaAgentDaemonSetSpec.GetName() && request.Namespace == r.SharedInfo.AntreaAgentDaemonSetSpec.GetNamespace() {
@@ -95,22 +96,22 @@ func (r *PodReconciler) recreateResourceIfNotExist(request *reconcile.Request) e
 	err := r.Client.Default().CRClient().Get(context.TODO(), request.NamespacedName, curObject)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			r.Log.Info(fmt.Sprintf("K8s resource - '%s' dose not exist", request.Name))
+			r.Log.Info("Antrea workload is missing", "name", request.Name)
 		} else {
 			r.Log.Error(err, fmt.Sprintf("Could not retrieve K8s resource - '%s'", request.Name))
-			r.Status.SetDegraded(statusmanager.OperatorConfig, "ApplyObjectsError", fmt.Sprintf("Failed to apply objects: %v", err))
+			r.Status.SetDegraded(statusmanager.PodDeployment, "ApplyObjectsError", fmt.Sprintf("Failed to apply objects: %v", err))
 			return err
 		}
 	} else {
 		r.Log.Info(fmt.Sprintf("K8s resource - '%s' already exists", request.Name))
 		return nil
 	}
-	if err = apply.ApplyObject(context.TODO(), r.Client, objectSpec, ""); err != nil {
+	if err = apply.ApplyObject(context.TODO(), r.Client, objectSpec, r.subcontroller); err != nil {
 		r.Log.Error(
 			err, fmt.Sprintf("could not apply (%s) %s/%s",
 				objectSpec.GroupVersionKind(), objectSpec.GetNamespace(), objectSpec.GetName()))
 		r.Status.SetDegraded(
-			statusmanager.OperatorConfig, "ApplyOperatorConfig",
+			statusmanager.PodDeployment, "ApplyOperatorConfig",
 			fmt.Sprintf("Failed to apply operator configuration: %v", err))
 		return err
 	}

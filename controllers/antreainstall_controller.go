@@ -5,14 +5,18 @@ package controllers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
+
+	"antrea.io/antrea-operator/controllers/flow"
 
 	configv1 "github.com/openshift/api/config/v1"
 	ocoperv1 "github.com/openshift/api/operator/v1"
-	"github.com/openshift/cluster-network-operator/pkg/apply"
 	cnoclient "github.com/openshift/cluster-network-operator/pkg/client"
 	"github.com/openshift/cluster-network-operator/pkg/render"
 	appsv1 "k8s.io/api/apps/v1"
@@ -21,22 +25,26 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	uns "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	operatorv1 "antrea.io/antrea-operator/api/v1"
 	configutil "antrea.io/antrea-operator/controllers/config"
+	"antrea.io/antrea-operator/controllers/install"
 	"antrea.io/antrea-operator/controllers/sharedinfo"
 	"antrea.io/antrea-operator/controllers/statusmanager"
 	operatortypes "antrea.io/antrea-operator/controllers/types"
+	"antrea.io/antrea-operator/internal/version"
 )
 
 var log = ctrl.Log.WithName("controllers")
@@ -52,23 +60,27 @@ type AdaptorK8s struct {
 }
 
 type AdaptorOc struct {
-	Config configutil.Config
+	Config *configutil.ConfigOc
 }
 
 func (k8s *AdaptorK8s) SetupWithManager(r *AntreaInstallReconciler, mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&operatorv1.AntreaInstall{}).
+		Named("antrea-core-install").
+		For(install.Object(r.installGVK)).
 		Complete(r)
 }
 
 func (oc *AdaptorOc) SetupWithManager(r *AntreaInstallReconciler, mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&operatorv1.AntreaInstall{}).
-		Watches(&source.Kind{Type: &configv1.Network{}}, &handler.EnqueueRequestForObject{}).
+		Named("antrea-core-install").
+		For(install.Object(r.installGVK), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&configv1.Network{}, &handler.EnqueueRequestForObject{}).
+		Watches(&ocoperv1.Network{}, &handler.EnqueueRequestForObject{}).
+		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(r.flowDeploymentRequest)).
 		Complete(r)
 }
 
-func applyConfig(r *AntreaInstallReconciler, config configutil.Config, clusterConfig *configv1.Network, operConfig *operatorv1.AntreaInstall, operatorNetwork *ocoperv1.Network) (reconcile.Result, error) {
+func applyConfig(r *AntreaInstallReconciler, config configutil.Config, clusterConfig *configv1.Network, operConfig *operatorv1.AntreaInstall, operatorNetwork *ocoperv1.Network, raw *uns.Unstructured) (reconcile.Result, error) {
 	// Fill default configurations.
 	if err := config.FillConfigs(clusterConfig, operConfig); err != nil {
 		log.Error(err, "failed to fill configurations")
@@ -91,51 +103,137 @@ func applyConfig(r *AntreaInstallReconciler, config configutil.Config, clusterCo
 		return reconcile.Result{Requeue: true}, err
 	}
 
-	// Compare configurations change.
-	appliedConfig, err := r.getAppliedOperConfig()
-	if err != nil {
-		log.Error(err, "failed to get applied config")
-		r.Status.SetDegraded(statusmanager.OperatorConfig, "InternalError", fmt.Sprintf("Failed to get current configurations: %v", err))
+	renderData.Data[operatortypes.ReleaseVersion] = r.version
+	if r.configure != nil {
+		if err := r.configure(raw, renderData.Data); err != nil {
+			r.Status.SetDegraded(statusmanager.OperatorConfig, "RenderConfigError", err.Error())
+			return reconcile.Result{}, err
+		}
+	}
+	if renderData.Data[operatortypes.AntreaNamespaceRenderKey] != r.coreNamespace() {
+		err := fmt.Errorf("bundle configuration changed the selected Antrea namespace %q", r.coreNamespace())
+		r.Status.SetDegraded(statusmanager.OperatorConfig, "RenderConfigError", err.Error())
 		return reconcile.Result{}, err
 	}
+
+	var flowObjs []*uns.Unstructured
+	if clusterConfig != nil {
+		flowObjs, err = flow.Render(operConfig.Spec.FlowAggregator, r.coreNamespace(), renderData.Data)
+	} else if flowEnabled(operConfig.Spec.FlowAggregator) {
+		err = fmt.Errorf("managed Flow Aggregator requires OpenShift")
+	}
+	if err != nil {
+		r.Status.SetDegraded(statusmanager.OperatorConfig, "InvalidFlowConfiguration", err.Error())
+		return reconcile.Result{}, err
+	}
+
+	appliedConfig := r.AppliedOperConfig
+	openShift := clusterConfig != nil
+	if !openShift && r.Status.CoreResources == nil && appliedConfig == nil {
+		appliedConfig, err = r.getAppliedOperConfig()
+		if err != nil {
+			r.Status.SetDegraded(statusmanager.OperatorConfig, "InternalError", fmt.Sprintf("Failed to get current configurations: %v", err))
+			return reconcile.Result{}, err
+		}
+	}
 	agentNeedChange, controllerNeedChange, imageChange := configutil.NeedApplyChange(appliedConfig, operConfig)
-	if !agentNeedChange && !controllerNeedChange {
-		log.Info("no configuration change")
-	} else {
-		// Render configurations.
-		objs, err := render.RenderDir(operatortypes.DefaultManifestDir, renderData)
+	// A distribution's render may depend on fields outside the projection.
+	// Standalone keeps its existing comparison against the installed config.
+	if openShift || agentNeedChange || controllerNeedChange || r.Status.CoreResources != nil {
+		objs, err := render.RenderDir(r.manifestDir, renderData)
 		if err != nil {
 			log.Error(err, "failed to render configuration")
 			r.Status.SetDegraded(statusmanager.OperatorConfig, "RenderConfigError", fmt.Sprintf("Failed to render operator configurations: %v", err))
 			return reconcile.Result{Requeue: true}, err
 		}
 
-		// Update status and sharedInfo.
-		r.SharedInfo.Lock()
-		defer r.SharedInfo.Unlock()
-		if err = r.UpdateStatusManagerAndSharedInfo(r, objs, clusterConfig); err != nil {
-			return reconcile.Result{Requeue: true}, err
+		if openShift && r.Status.CoreResources == nil {
+			objs, err = flow.EnsureDestinationCRD(objs)
+			if err != nil {
+				return reconcile.Result{}, err
+			}
+		}
+		objs = append(objs, flowObjs...)
+		var operands openShiftOperands
+		if openShift {
+			operands, err = r.prepareOpenShiftOperands(objs, r.Adaptor.(*AdaptorOc).Config, clusterConfig, operConfig)
+			if err != nil {
+				r.Status.SetDegraded(statusmanager.OperatorConfig, "InvalidResourceBundle", err.Error())
+				return reconcile.Result{}, err
+			}
+			if operands.managedPSK != nil {
+				objs = append(objs, operands.managedPSK)
+			}
+		}
+		inventory, err := r.prepareInventory(objs, clusterConfig)
+		if err != nil {
+			r.Status.SetDegraded(statusmanager.OperatorConfig, "InvalidResourceBundle", err.Error())
+			return reconcile.Result{}, err
 		}
 
-		// Apply configurations.
-		for _, obj := range objs {
-			if err = apply.ApplyObject(context.TODO(), r.Client, obj, ""); err != nil {
-				log.Error(err, "failed to apply resource")
-				r.Status.SetDegraded(statusmanager.OperatorConfig, "ApplyObjectsError", fmt.Sprintf("Failed to apply operator configurations: %v", err))
-				return reconcile.Result{Requeue: true}, err
+		if len(flowObjs) != 0 {
+			if err := validateFlowAgent(inventory.agent, objs); err != nil {
+				r.Status.SetDegraded(statusmanager.OperatorConfig, "InvalidFlowConfiguration", err.Error())
+				return reconcile.Result{}, err
 			}
+		}
+		r.SharedInfo.Lock()
+		defer r.SharedInfo.Unlock()
+		if openShift {
+			if err := r.checkOpenShiftNamespace(); err != nil {
+				r.Status.SetDegraded(statusmanager.OperatorConfig, "CoreNamespaceBlocked", err.Error())
+				return reconcile.Result{}, err
+			}
+			if err := r.validateIPsecCredential(operands); err != nil {
+				r.Status.SetDegraded(statusmanager.OperatorConfig, "IPsecCredentialUnavailable", err.Error())
+				return reconcile.Result{}, err
+			}
+		}
+		if err := r.checkFlowOwnership(context.TODO(), flowObjs); err != nil {
+			r.Status.SetDegraded(statusmanager.OperatorConfig, "FlowOwnershipConflict", err.Error())
+			return reconcile.Result{}, err
+		}
+		applyOrder := objs
+		if openShift {
+			// Publish config and prerequisites before starting the rollout.
+			applyOrder = make([]*uns.Unstructured, 0, len(objs))
+			for _, obj := range objs {
+				if obj != inventory.agent && obj != inventory.controller {
+					applyOrder = append(applyOrder, obj)
+				}
+			}
+			applyOrder = append(applyOrder, inventory.controller, inventory.agent)
+		}
+		for _, obj := range applyOrder {
+			if openShift && obj == inventory.agent {
+				if err := r.stampIPsecCredential(operands); err != nil {
+					r.Status.SetDegraded(statusmanager.OperatorConfig, "IPsecCredentialUnavailable", err.Error())
+					return reconcile.Result{}, err
+				}
+			}
+			if err = r.applyOperand(context.TODO(), obj); err != nil {
+				if obj == operands.managedPSK {
+					err = fmt.Errorf("could not apply managed IPsec credential Secret %s/%s (%s)", obj.GetNamespace(), obj.GetName(), apierrors.ReasonForError(err))
+				}
+				r.Status.SetDegraded(statusmanager.OperatorConfig, "ApplyObjectsError", fmt.Sprintf("Failed to apply operator configurations: %v", err))
+				return reconcile.Result{}, err
+			}
+		}
+		if err := r.publishInventory(inventory); err != nil {
+			r.Status.SetDegraded(statusmanager.OperatorConfig, "InventoryError", err.Error())
+			return reconcile.Result{}, err
 		}
 
 		// Delete old antrea-agent and antrea-controller pods.
-		if r.AppliedOperConfig != nil && agentNeedChange && !imageChange {
-			if err = deleteExistingPods(r.Client.Default().CRClient(), operatortypes.AntreaAgentDaemonSetName); err != nil {
+		if !openShift && r.Status.CoreResources == nil && r.AppliedOperConfig != nil && agentNeedChange && !imageChange {
+			if err = r.deleteExistingPods(operatortypes.AntreaAgentDaemonSetName); err != nil {
 				msg := fmt.Sprintf("DaemonSet %s is not using the latest configuration updates because: %v", operatortypes.AntreaAgentDaemonSetName, err)
 				r.Status.SetDegraded(statusmanager.OperatorConfig, "DeleteOldPodsError", msg)
 				return reconcile.Result{Requeue: true}, err
 			}
 		}
-		if r.AppliedOperConfig != nil && controllerNeedChange && !imageChange {
-			if err = deleteExistingPods(r.Client.Default().CRClient(), operatortypes.AntreaControllerDeploymentName); err != nil {
+		if !openShift && r.Status.CoreResources == nil && r.AppliedOperConfig != nil && controllerNeedChange && !imageChange {
+			if err = r.deleteExistingPods(operatortypes.AntreaControllerDeploymentName); err != nil {
 				msg := fmt.Sprintf("Deployment %s is not using the latest configuration updates because: %v", operatortypes.AntreaControllerDeploymentName, err)
 				r.Status.SetDegraded(statusmanager.OperatorConfig, "DeleteOldPodsError", msg)
 				return reconcile.Result{Requeue: true}, err
@@ -145,28 +243,33 @@ func applyConfig(r *AntreaInstallReconciler, config configutil.Config, clusterCo
 	return reconcile.Result{}, nil
 }
 
-func fetchAntreaInstall(r *AntreaInstallReconciler, request ctrl.Request) (*operatorv1.AntreaInstall, error, bool, bool) {
-	// Fetch antrea-install CR.
-	operConfig := &operatorv1.AntreaInstall{}
-	err := r.Client.Default().CRClient().Get(context.TODO(), types.NamespacedName{Namespace: operatortypes.OperatorNameSpace, Name: operatortypes.OperatorConfigName}, operConfig)
+func fetchAntreaInstall(r *AntreaInstallReconciler, request ctrl.Request) (*operatorv1.AntreaInstall, *uns.Unstructured, error) {
+	raw, err := install.Read(context.TODO(), r.Client.Default().CRClient(), r.installGVK)
+	if apierrors.IsNotFound(err) {
+		r.Status.SetDegraded(statusmanager.ClusterConfig, "NoAntreaInstallCR", fmt.Sprintf("%s CR not found", operatortypes.OperatorConfigName))
+		return nil, nil, nil
+	}
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			msg := fmt.Sprintf("%s CR not found", operatortypes.OperatorConfigName)
-			log.Info(msg)
-			r.Status.SetDegraded(statusmanager.ClusterConfig, "NoAntreaInstallCR", msg)
-			return nil, err, false, false
-		}
-		log.Error(err, "failed to get antrea-install CR")
-		r.Status.SetDegraded(statusmanager.OperatorConfig, "InvalidAntreaInstallCR", fmt.Sprintf("Failed to get operator CR: %v", err))
-		return nil, err, true, false
+		r.Status.SetDegraded(statusmanager.OperatorConfig, "InvalidAntreaInstallCR", err.Error())
+		return nil, nil, err
 	}
-	if request.Name == operConfig.Name && r.AppliedOperConfig != nil {
-		if reflect.DeepEqual(operConfig.Spec, r.AppliedOperConfig.Spec) {
-			log.Info("no configuration change")
-			return operConfig, nil, true, false
+	// Status changes leave generation unchanged. A recreated install may
+	// reuse a generation but has a different UID.
+	applied := r.AppliedOperConfig
+	if request.Name == raw.GetName() && applied != nil && raw.GetGeneration() == applied.Generation && raw.GetUID() == applied.UID {
+		if r.SharedInfo.AntreaPlatform == "kubernetes" {
+			return nil, nil, nil
+		}
+		// Flow rollout polls can refresh status between full core repairs.
+		if (applied.Spec.FlowAggregator != nil || hadFlowCondition(raw)) && time.Since(r.lastFlowApply) < ResyncPeriod {
+			return nil, raw, nil
 		}
 	}
-	return operConfig, nil, true, true
+	core, err := install.CoreConfig(raw)
+	if err != nil {
+		r.Status.SetDegraded(statusmanager.OperatorConfig, "InvalidAntreaInstallCR", err.Error())
+	}
+	return core, raw, err
 }
 
 func isOperatorRequest(r *AntreaInstallReconciler, request ctrl.Request) bool {
@@ -188,19 +291,16 @@ func (k8s *AdaptorK8s) Reconcile(r *AntreaInstallReconciler, request ctrl.Reques
 	}
 
 	// Fetch antrea-install CR.
-	operConfig, err, found, change := fetchAntreaInstall(r, request)
-	if err != nil && !found {
-		return reconcile.Result{}, nil
-	}
+	operConfig, raw, err := fetchAntreaInstall(r, request)
 	if err != nil {
 		return reconcile.Result{Requeue: true}, err
 	}
-	if !change {
+	if operConfig == nil {
 		return reconcile.Result{}, nil
 	}
 
 	// Apply configuration.
-	if result, err := applyConfig(r, k8s.Config, nil, operConfig, nil); err != nil {
+	if result, err := applyConfig(r, k8s.Config, nil, operConfig, nil, raw); err != nil {
 		return result, err
 	}
 
@@ -231,64 +331,66 @@ func (oc *AdaptorOc) Reconcile(r *AntreaInstallReconciler, request ctrl.Request)
 		log.Error(err, "failed to get Cluster Network CR")
 		return reconcile.Result{Requeue: true}, err
 	}
-	if request.Name == clusterConfig.Name && r.AppliedClusterConfig != nil {
-		if reflect.DeepEqual(clusterConfig.Spec, r.AppliedClusterConfig.Spec) {
-			log.Info("no configuration change")
-			return reconcile.Result{}, nil
-		}
-	}
-
 	// Fetch the Network.operator.openshift.io instance
 	operatorNetwork := &ocoperv1.Network{}
 	err = r.Client.Default().CRClient().Get(context.TODO(), types.NamespacedName{Name: operatortypes.ClusterOperatorNetworkName}, operatorNetwork)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			r.Status.SetDegraded(statusmanager.OperatorConfig, "NoClusterNetworkOperatorConfig", fmt.Sprintf("Cluster network operator configuration not found"))
-			return reconcile.Result{}, nil
+			return reconcile.Result{RequeueAfter: ResyncPeriod}, nil
 		}
 		// Error reading the object - requeue the request.
 		log.Error(err, "Unable to retrieve Network.operator.openshift.io object")
 		return reconcile.Result{Requeue: true}, err
 	}
+	if err := configutil.ValidateOpenShiftNetwork(clusterConfig, operatorNetwork); err != nil {
+		r.Status.SetDegraded(statusmanager.ClusterConfig, "InvalidClusterNetwork", err.Error())
+		return reconcile.Result{RequeueAfter: ResyncPeriod}, nil
+	}
 
 	// Fetch antrea-install CR.
-	operConfig, err, found, change := fetchAntreaInstall(r, request)
-	if err != nil && !found {
-		return reconcile.Result{}, nil
-	}
+	operConfig, raw, err := fetchAntreaInstall(r, request)
 	if err != nil {
 		return reconcile.Result{Requeue: true}, err
 	}
-	if !change {
+	if operConfig == nil {
+		if raw != nil && r.AppliedOperConfig != nil {
+			r.Status.SetFromPods()
+			delay, err := r.reportFlow(context.TODO(), r.AppliedOperConfig, raw)
+			return reconcile.Result{RequeueAfter: delay}, err
+		}
 		return reconcile.Result{}, nil
 	}
 
 	// Apply configuration.
-	if result, err := applyConfig(r, oc.Config, clusterConfig, operConfig, operatorNetwork); err != nil {
+	if result, err := applyConfig(r, oc.Config, clusterConfig, operConfig, operatorNetwork, raw); err != nil {
 		return result, err
 	}
 
 	// Update cluster network CR status.
-	clusterNetworkConfigChanged := configutil.HasClusterNetworkConfigChange(r.AppliedClusterConfig, clusterConfig)
-	defaultMTUChanged, curDefaultMTU, err := configutil.HasDefaultMTUChange(r.AppliedOperConfig, operConfig)
+	curDefaultMTU, err := configutil.DefaultMTU(operConfig)
 	if err != nil {
 		r.Status.SetDegraded(statusmanager.OperatorConfig, "UpdateNetworkStatusError", fmt.Sprintf("failed to check default MTU configuration: %v", err))
 		return reconcile.Result{Requeue: true}, err
 	}
-	if clusterNetworkConfigChanged || defaultMTUChanged {
-		if err = updateNetworkStatus(r.Client, clusterConfig, curDefaultMTU); err != nil {
-			r.Status.SetDegraded(statusmanager.ClusterConfig, "UpdateNetworkStatusError", fmt.Sprintf("Failed to update network status: %v", err))
-			return reconcile.Result{Requeue: true}, err
-		}
+	if err = updateNetworkStatus(r.Client.Default().CRClient(), clusterConfig, curDefaultMTU); err != nil {
+		r.Status.SetDegraded(statusmanager.ClusterConfig, "UpdateNetworkStatusError", fmt.Sprintf("Failed to update network status: %v", err))
+		return reconcile.Result{Requeue: true}, err
+	}
+	if err := install.ReportCoreAppliedGeneration(context.TODO(), r.Client.Default().CRClient(), r.installGVK, operConfig.UID, operConfig.Generation); err != nil {
+		r.Status.SetDegraded(statusmanager.OperatorConfig, "InstallStatusError", fmt.Sprintf("Failed to record the applied core generation: %v", err))
+		return reconcile.Result{}, err
 	}
 
 	r.Status.SetNotDegraded(statusmanager.ClusterConfig)
 	r.Status.SetNotDegraded(statusmanager.OperatorConfig)
+	r.Status.SetFromPods()
 
+	r.lastFlowApply = time.Now()
 	r.AppliedClusterConfig = clusterConfig
 	r.AppliedOperConfig = operConfig
-
-	return reconcile.Result{}, nil
+	delay, err := r.reportFlow(context.TODO(), operConfig, raw)
+	return reconcile.Result{RequeueAfter: delay}, err
 }
 
 // AntreaInstallReconciler reconciles a AntreaInstall object
@@ -300,6 +402,12 @@ type AntreaInstallReconciler struct {
 	Mapper meta.RESTMapper
 
 	Adaptor
+	installGVK    schema.GroupVersionKind
+	manifestDir   string
+	version       string
+	configure     func(*uns.Unstructured, map[string]interface{}) error
+	subcontroller string
+	lastFlowApply time.Time
 
 	SharedInfo           *sharedinfo.SharedInfo
 	AppliedClusterConfig *configv1.Network
@@ -308,12 +416,14 @@ type AntreaInstallReconciler struct {
 
 func New(mgr ctrl.Manager, statusManager *statusmanager.StatusManager, info *sharedinfo.SharedInfo, cli cnoclient.Client) (*AntreaInstallReconciler, error) {
 	r := AntreaInstallReconciler{
-		Client:     cli,
-		Log:        ctrl.Log.WithName("controllers").WithName("AntreaInstall"),
-		Scheme:     mgr.GetScheme(),
-		Status:     statusManager,
-		Mapper:     mgr.GetRESTMapper(),
-		SharedInfo: info,
+		Client:      cli,
+		manifestDir: operatortypes.DefaultManifestDir,
+		version:     version.GetVersion(),
+		Log:         ctrl.Log.WithName("controllers").WithName("AntreaInstall"),
+		Scheme:      mgr.GetScheme(),
+		Status:      statusManager,
+		Mapper:      mgr.GetRESTMapper(),
+		SharedInfo:  info,
 	}
 	switch info.AntreaPlatform {
 	case "openshift":
@@ -334,6 +444,13 @@ func (r *AntreaInstallReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return r.Adaptor.SetupWithManager(r, mgr)
 }
 
+func (r *AntreaInstallReconciler) coreNamespace() string {
+	if oc, ok := r.Adaptor.(*AdaptorOc); ok {
+		return oc.Config.Namespace()
+	}
+	return operatortypes.AntreaNamespace
+}
+
 // +kubebuilder:rbac:groups=operator.antrea.vmware.com,resources=antreainstalls,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=operator.antrea.vmware.com,resources=antreainstalls/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=config.openshift.io,resources=clusteroperators,verbs=get;list;watch;create;update;patch;delete
@@ -342,6 +459,13 @@ func (r *AntreaInstallReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // +kubebuilder:rbac:groups=operator.openshift.io,resources=networks,verbs=get;list;watch;patch;update
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;watch;list
 // +kubebuilder:rbac:groups="",resources=namespaces;pods;configmaps;services;serviceaccounts,verbs=create;delete;get;list;patch;update;watch;deletecollection
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=create
+// +kubebuilder:rbac:groups="",resources=secrets,resourceNames=flow-aggregator-ca-tls;flow-aggregator-client-tls,verbs=get;list;watch;update;patch;delete
+// +kubebuilder:rbac:groups=crd.antrea.io,resources=flowexporterdestinations,verbs=get;list;watch
+// +kubebuilder:rbac:groups=crd.antrea.io,resources=flowexporterdestinations,verbs=create
+// +kubebuilder:rbac:groups=crd.antrea.io,resources=flowexporterdestinations,resourceNames=operator-flow-aggregator,verbs=patch;delete
+// +kubebuilder:rbac:groups=observability.antrea.io,resources=flows,verbs=list;watch
+// +kubebuilder:rbac:groups=observability.antrea.io,resources=flows/identity,verbs=get
 // +kubebuilder:rbac:groups=apps,resources=deployments;daemonsets,verbs=create;delete;get;list;patch;update;watch
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=create;delete;get;list;patch;update;watch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings;roles;rolebindings,verbs=create;delete;get;list;patch;update;watch
@@ -371,7 +495,7 @@ func (r *AntreaInstallReconciler) getAppliedOperConfig() (*operatorv1.AntreaInst
 	configList := &corev1.ConfigMapList{}
 	label := map[string]string{"app": "antrea"}
 	crcClient := r.Client.Default().CRClient()
-	if err := crcClient.List(context.TODO(), configList, client.InNamespace(operatortypes.AntreaNamespace), client.MatchingLabels(label)); err != nil {
+	if err := crcClient.List(context.TODO(), configList, client.InNamespace(r.coreNamespace()), client.MatchingLabels(label)); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		} else {
@@ -389,7 +513,7 @@ func (r *AntreaInstallReconciler) getAppliedOperConfig() (*operatorv1.AntreaInst
 		return nil, nil
 	}
 	antreaControllerDeployment := appsv1.Deployment{}
-	if err := crcClient.Get(context.TODO(), types.NamespacedName{Namespace: operatortypes.AntreaNamespace, Name: operatortypes.AntreaControllerDeploymentName}, &antreaControllerDeployment); err != nil {
+	if err := crcClient.Get(context.TODO(), types.NamespacedName{Namespace: r.coreNamespace(), Name: operatortypes.AntreaControllerDeploymentName}, &antreaControllerDeployment); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		} else {
@@ -407,79 +531,144 @@ func (r *AntreaInstallReconciler) getAppliedOperConfig() (*operatorv1.AntreaInst
 	return operConfig, nil
 }
 
-func deleteExistingPods(c client.Client, component string) error {
+func (r *AntreaInstallReconciler) deleteExistingPods(component string) error {
 	var period int64 = 0
 	policy := metav1.DeletePropagationBackground
 	label := map[string]string{"component": component}
-	err := c.DeleteAllOf(context.TODO(), &corev1.Pod{}, client.InNamespace(operatortypes.AntreaNamespace), client.MatchingLabels(label), client.PropagationPolicy(policy), client.GracePeriodSeconds(period))
+	err := r.Client.Default().CRClient().DeleteAllOf(context.TODO(), &corev1.Pod{}, client.InNamespace(r.coreNamespace()), client.MatchingLabels(label), client.PropagationPolicy(policy), client.GracePeriodSeconds(period))
 	if err != nil {
 		log.Error(err, fmt.Sprintf("failed to delete pods for component: %s", component))
 	}
 	return err
 }
 
-func updateNetworkStatus(c cnoclient.Client, clusterConfig *configv1.Network, defaultMTU int) error {
-	status := configutil.BuildNetworkStatus(clusterConfig, defaultMTU)
-	clusterConfig.Status = *status
-	if err := apply.ApplyObject(context.TODO(), c, clusterConfig, ""); err != nil {
-		log.Error(err, fmt.Sprintf("Could not apply (%s) %s/%s", clusterConfig.GroupVersionKind(),
-			clusterConfig.GetNamespace(), clusterConfig.GetName()))
+func updateNetworkStatus(c client.Client, clusterConfig *configv1.Network, defaultMTU int) error {
+	desired := configutil.BuildNetworkStatus(clusterConfig, defaultMTU)
+	updated := clusterConfig.DeepCopy()
+	updated.Status.ServiceNetwork = desired.ServiceNetwork
+	updated.Status.ClusterNetwork = desired.ClusterNetwork
+	updated.Status.NetworkType = desired.NetworkType
+	updated.Status.ClusterNetworkMTU = desired.ClusterNetworkMTU
+	if reflect.DeepEqual(clusterConfig.Status, updated.Status) {
+		return nil
+	}
+	// Network config has no /status subresource. Limit the patch to our
+	// observed network fields and re-reconcile on concurrent changes.
+	return c.Patch(context.TODO(), updated, client.MergeFromWithOptions(clusterConfig, client.MergeFromWithOptimisticLock{}))
+}
+
+type resourceInventory struct {
+	daemonSets, deployments []types.NamespacedName
+	related                 []configv1.ObjectReference
+	agent, controller       *uns.Unstructured
+}
+
+func (r *AntreaInstallReconciler) prepareInventory(objs []*uns.Unstructured, clusterConfig *configv1.Network) (*resourceInventory, error) {
+	inventory := &resourceInventory{}
+	seen := make(map[configv1.ObjectReference]bool)
+	configMaps := make(map[string]interface{})
+	installKind := install.Object(r.installGVK).GroupVersionKind().GroupKind()
+	coreNamespace := r.coreNamespace()
+	for _, obj := range objs {
+		gvk := obj.GroupVersionKind()
+		mapping, err := r.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		if err != nil {
+			// The CRD may be installed by this same bundle. The first
+			// destination apply retries after discovery observes it.
+			if gvk != flow.DestinationGVK || !meta.IsNoMatchError(err) || !flow.HasDestinationCRD(objs) {
+				return nil, fmt.Errorf("mapping %s: %w", gvk, err)
+			}
+			mapping = &meta.RESTMapping{Resource: gvk.GroupVersion().WithResource("flowexporterdestinations")}
+		}
+		ref := configv1.ObjectReference{Group: gvk.Group, Resource: mapping.Resource.Resource, Namespace: obj.GetNamespace(), Name: obj.GetName()}
+		if ref.Name == "" || seen[ref] {
+			return nil, fmt.Errorf("missing or duplicate bundle identity: %+v", ref)
+		}
+		seen[ref] = true
+		if r.Status.CoreResources != nil && !r.Status.CoreResources[ref] {
+			return nil, fmt.Errorf("bundle contains an object outside core ownership: %+v", ref)
+		}
+		if ref.Group == "apiextensions.k8s.io" && ref.Resource == "customresourcedefinitions" {
+			kind, _, err := uns.NestedString(obj.Object, "spec", "names", "kind")
+			if err != nil {
+				return nil, err
+			}
+			if kind == installKind.Kind || ref.Name == "antreainstalls."+installKind.Group {
+				return nil, fmt.Errorf("the distribution manages the install CRD: %+v", ref)
+			}
+		}
+		if gvk.GroupKind() == installKind {
+			return nil, fmt.Errorf("the install input cannot be a core operand: %+v", ref)
+		}
+		inventory.related = append(inventory.related, ref)
+		labels := obj.GetLabels()
+		if labels == nil {
+			labels = make(map[string]string)
+		}
+		if owner := labels[statusmanager.OperandLabel]; owner != "" && owner != statusmanager.CoreOperand {
+			return nil, fmt.Errorf("bundle resource %+v declares operand %q", ref, owner)
+		}
+		labels[statusmanager.OperandLabel] = statusmanager.CoreOperand
+		obj.SetLabels(labels)
+		if clusterConfig != nil {
+			if err := controllerutil.SetControllerReference(clusterConfig, obj, r.Scheme); err != nil {
+				return nil, err
+			}
+		}
+		key := client.ObjectKeyFromObject(obj)
+		if (clusterConfig != nil || r.Status.CoreResources != nil) && obj.GetLabels()[flow.ComponentLabel] != flow.Name && gvk == corev1.SchemeGroupVersion.WithKind("ConfigMap") {
+			configMaps[key.String()] = []interface{}{obj.Object["data"], obj.Object["binaryData"]}
+		}
+		if gvk == appsv1.SchemeGroupVersion.WithKind("DaemonSet") {
+			inventory.daemonSets = append(inventory.daemonSets, key)
+			if key == (client.ObjectKey{Namespace: coreNamespace, Name: operatortypes.AntreaAgentDaemonSetName}) {
+				inventory.agent = obj
+			}
+		}
+		if gvk == appsv1.SchemeGroupVersion.WithKind("Deployment") {
+			inventory.deployments = append(inventory.deployments, key)
+			if key == (client.ObjectKey{Namespace: coreNamespace, Name: operatortypes.AntreaControllerDeploymentName}) {
+				inventory.controller = obj
+			}
+		}
+	}
+	if inventory.agent == nil || inventory.controller == nil {
+		return nil, fmt.Errorf("bundle requires %s DaemonSet and %s Deployment in %s", operatortypes.AntreaAgentDaemonSetName, operatortypes.AntreaControllerDeploymentName, coreNamespace)
+	}
+	// OpenShift and composed bundles roll Pods through their workload template.
+	// This avoids deleting Pods by a component label shared with other owners.
+	if clusterConfig != nil || r.Status.CoreResources != nil {
+		// Hash the rendered data, including distribution values. encoding/json
+		// orders map keys, so manifest order and metadata do not trigger rolls.
+		data, err := json.Marshal(configMaps)
+		if err != nil {
+			return nil, err
+		}
+		revision := fmt.Sprintf("%x", sha256.Sum256(data))
+		for _, workload := range []*uns.Unstructured{inventory.agent, inventory.controller} {
+			if err := uns.SetNestedField(workload.Object, revision, "spec", "template", "metadata", "annotations", "operator.antrea.io/core-config-hash"); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return inventory, nil
+}
+
+func (r *AntreaInstallReconciler) publishInventory(inventory *resourceInventory) error {
+	if err := r.Status.SetInventory(inventory.daemonSets, inventory.deployments, inventory.related); err != nil {
 		return err
 	}
-	log.Info("Successfully updated Network Status")
+	r.SharedInfo.AntreaAgentDaemonSetSpec = inventory.agent.DeepCopy()
+	r.SharedInfo.AntreaControllerDeploymentSpec = inventory.controller.DeepCopy()
 	return nil
 }
 
 func updateStatusManagerAndSharedInfo(r *AntreaInstallReconciler, objs []*uns.Unstructured, clusterConfig *configv1.Network) error {
-	var daemonSets, deployments []types.NamespacedName
-	var relatedObjects []configv1.ObjectReference
-	var daemonSetObject, deploymentObject *uns.Unstructured
-	for _, obj := range objs {
-		if obj.GetAPIVersion() == "apps/v1" && obj.GetKind() == "DaemonSet" {
-			daemonSets = append(daemonSets, types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()})
-			daemonSetObject = obj
-		} else if obj.GetAPIVersion() == "apps/v1" && obj.GetKind() == "Deployment" {
-			deployments = append(deployments, types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()})
-			deploymentObject = obj
-		}
-		restMapping, err := r.Mapper.RESTMapping(obj.GroupVersionKind().GroupKind())
-		if err != nil {
-			log.Error(err, "failed to get REST mapping for storing related object")
-			continue
-		}
-		relatedObjects = append(relatedObjects, configv1.ObjectReference{
-			Group:     obj.GetObjectKind().GroupVersionKind().Group,
-			Resource:  restMapping.Resource.Resource,
-			Name:      obj.GetName(),
-			Namespace: obj.GetNamespace(),
-		})
-		if clusterConfig != nil {
-			if err := controllerutil.SetControllerReference(clusterConfig, obj, r.Scheme); err != nil {
-				log.Error(err, "failed to set owner reference", "resource", obj.GetName())
-				r.Status.SetDegraded(statusmanager.OperatorConfig, "ApplyObjectsError", fmt.Sprintf("Failed to set owner reference: %v", err))
-				return err
-			}
-		}
-	}
-	if daemonSetObject == nil || deploymentObject == nil {
-		var missedResources []string
-		if daemonSetObject == nil {
-			missedResources = append(missedResources, fmt.Sprintf("DaemonSet: %s", operatortypes.AntreaAgentDaemonSetName))
-		}
-		if deploymentObject == nil {
-			missedResources = append(missedResources, fmt.Sprintf("Deployment: %s", operatortypes.AntreaControllerDeploymentName))
-		}
-		err := fmt.Errorf("configuration of resources %v is missing", missedResources)
-		log.Error(nil, err.Error())
-		r.Status.SetDegraded(statusmanager.OperatorConfig, "ApplyObjectsError", err.Error())
+	inventory, err := r.prepareInventory(objs, clusterConfig)
+	if err != nil {
 		return err
 	}
-	r.Status.SetDaemonSets(daemonSets)
-	r.Status.SetDeployments(deployments)
-	r.Status.SetRelatedObjects(relatedObjects)
-	r.SharedInfo.AntreaAgentDaemonSetSpec = daemonSetObject.DeepCopy()
-	r.SharedInfo.AntreaControllerDeploymentSpec = deploymentObject.DeepCopy()
-	return nil
+	return r.publishInventory(inventory)
 }
 
 func (a *AdaptorK8s) UpdateStatusManagerAndSharedInfo(r *AntreaInstallReconciler, objs []*uns.Unstructured, clusterConfig *configv1.Network) error {

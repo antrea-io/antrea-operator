@@ -1,9 +1,7 @@
-
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  creationTimestamp: null
   name: antrea-operator
 rules:
 - nonResourceURLs:
@@ -40,6 +38,26 @@ rules:
   verbs:
   - get
   - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+- apiGroups:
+  - ""
+  resourceNames:
+  - flow-aggregator-ca-tls
+  - flow-aggregator-client-tls
+  resources:
+  - secrets
+  verbs:
+  - delete
+  - get
+  - list
+  - patch
+  - update
   - watch
 - apiGroups:
   - admissionregistration.k8s.io
@@ -159,6 +177,24 @@ rules:
 - apiGroups:
   - crd.antrea.io
   resources:
+  - flowexporterdestinations
+  verbs:
+  - create
+  - get
+  - list
+  - watch
+- apiGroups:
+  - crd.antrea.io
+  resourceNames:
+  - operator-flow-aggregator
+  resources:
+  - flowexporterdestinations
+  verbs:
+  - delete
+  - patch
+- apiGroups:
+  - crd.antrea.io
+  resources:
   - traceflows
   - traceflows/status
   verbs:
@@ -177,6 +213,19 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - observability.antrea.io
+  resources:
+  - flows
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - observability.antrea.io
+  resources:
+  - flows/identity
+  verbs:
+  - get
 - apiGroups:
   - operator.antrea.vmware.com
   resources:

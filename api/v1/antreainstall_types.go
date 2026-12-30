@@ -11,6 +11,24 @@ import (
 // EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
 
+// FlowAggregatorSpec configures the operator-managed OpenShift flow pipeline.
+type FlowAggregatorSpec struct {
+	// Enabled deploys the aggregator and configures dynamic export from the agents.
+	Enabled bool `json:"enabled"`
+	// Mode defaults to Aggregate. Proxy forwards individual agent observations.
+	// +kubebuilder:validation:Enum=Aggregate;Proxy
+	Mode string `json:"mode,omitempty"`
+	// CollectorAddress enables IPFIX export to an external TCP receiver (IPv4 or DNS host:port).
+	// It is required unless EnableFlowStreamService is true.
+	CollectorAddress string `json:"collectorAddress,omitempty"`
+	// EnableFlowStreamService exposes authenticated flow streaming in Aggregate mode.
+	EnableFlowStreamService bool `json:"enableFlowStreamService,omitempty"`
+	// PodLabels includes endpoint Pod labels in exported records.
+	PodLabels bool `json:"podLabels,omitempty"`
+	// Image overrides the distribution's Flow Aggregator image.
+	Image string `json:"image,omitempty"`
+}
+
 // AntreaInstallSpec defines the desired state of AntreaInstall
 type AntreaInstallSpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
@@ -40,6 +58,36 @@ type AntreaInstallSpec struct {
 	// +operator-sdk:csv:customresourcedefinitions:type=spec
 	// +optional
 	AntreaImage string `json:"antreaImage,omitempty"`
+
+	// FlowAggregator selects optional upstream flow management on OpenShift.
+	FlowAggregator *FlowAggregatorSpec `json:"flowAggregator,omitempty"`
+
+	// CoreNamespace, when specified, must match the namespace selected at
+	// operator startup for the OpenShift core workloads.
+	// +optional
+	CoreNamespace string `json:"coreNamespace,omitempty"`
+
+	// AntreaAgentImage overrides the common image on OpenShift.
+	// +optional
+	AntreaAgentImage string `json:"antreaAgentImage,omitempty"`
+
+	// AntreaControllerImage overrides the common image on OpenShift.
+	// +optional
+	AntreaControllerImage string `json:"antreaControllerImage,omitempty"`
+
+	// TrafficEncryptionMode selects the OpenShift agent's traffic encryption.
+	// +optional
+	TrafficEncryptionMode string `json:"trafficEncryptionMode,omitempty"`
+
+	// PSK is the legacy inline preshared key for IPsec IKE. Use a Secret
+	// reference for new installs.
+	// +optional
+	PSK string `json:"psk,omitempty"`
+
+	// IPsecPSKSecretName names the external Secret with key psk in the core
+	// namespace. It is mutually exclusive with PSK.
+	// +optional
+	IPsecPSKSecretName string `json:"ipsecPSKSecretName,omitempty"`
 }
 
 // AntreaInstallStatus defines the observed state of AntreaInstall
@@ -51,6 +99,11 @@ type AntreaInstallStatus struct {
 	// +operator-sdk:csv:customresourcedefinitions:type=status
 	// +optional
 	Conditions []InstallCondition `json:"conditions,omitempty"`
+
+	// CoreAppliedGeneration is the OpenShift install generation last applied
+	// by core. Workload availability is reported by the conditions.
+	// +optional
+	CoreAppliedGeneration int64 `json:"coreAppliedGeneration,omitempty"`
 }
 
 // +kubebuilder:object:generate=false

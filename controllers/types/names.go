@@ -4,9 +4,11 @@
 package types
 
 const (
-	AntreaClusterOperatorName = "antrea"
-	AntreaImageRenderKey      = "AntreaImage"
-	ReleaseVersion            = "ReleaseVersion"
+	AntreaClusterOperatorName      = "antrea"
+	AntreaImageRenderKey           = "AntreaImage"
+	AntreaAgentImageRenderKey      = "AntreaAgentImage"
+	AntreaControllerImageRenderKey = "AntreaControllerImage"
+	ReleaseVersion                 = "ReleaseVersion"
 
 	AntreaAgentConfigOption    = "antrea-agent.conf"
 	AntreaAgentConfigRenderKey = "AntreaAgentConfig"
@@ -26,10 +28,16 @@ const (
 	ClusterOperatorNetworkName = "cluster"
 
 	AntreaNamespace                = "kube-system"
+	AntreaNamespaceRenderKey       = "AntreaNamespace"
 	AntreaAgentDaemonSetName       = "antrea-agent"
 	AntreaControllerDeploymentName = "antrea-controller"
 	AntreaConfigMapName            = "antrea-config"
 
 	CNIConfDirRenderKey = "CNIConfDir"
 	CNIBinDirRenderKey  = "CNIBinDir"
+
+	IPsecPSKKey         = "psk"
+	DefaultIPsecPSKName = "antrea-ipsec"
+	ManagedIPsecPSKName = "antrea-ipsec-operator-psk"
+	IPsecCAName         = "antrea-ipsec-ca"
 )

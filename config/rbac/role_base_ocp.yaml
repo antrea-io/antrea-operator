@@ -4,6 +4,14 @@ metadata:
   name: antrea-operator
 rules:
 - apiGroups:
+    - coordination.k8s.io
+  resources:
+    - leases
+  verbs:
+    - create
+    - get
+    - update
+- apiGroups:
     - config.openshift.io
   resources:
     - clusteroperators
@@ -59,3 +67,25 @@ rules:
     - securitycontextconstraints
   verbs:
     - use
+    - patch
+- apiGroups: [""]
+  resources: [secrets]
+  verbs: [create]
+- apiGroups: [""]
+  resources: [secrets]
+  resourceNames: [flow-aggregator-ca-tls, flow-aggregator-client-tls]
+  verbs: [get, list, watch, update, patch, delete]
+- apiGroups: [crd.antrea.io]
+  resources: [flowexporterdestinations]
+  verbs: [create, get, list, watch]
+- apiGroups: [crd.antrea.io]
+  resources: [flowexporterdestinations]
+  resourceNames: [operator-flow-aggregator]
+  verbs: [patch, delete]
+# Kubernetes requires the operator to hold the rules it grants to flow viewers.
+- apiGroups: [observability.antrea.io]
+  resources: [flows]
+  verbs: [list, watch]
+- apiGroups: [observability.antrea.io]
+  resources: [flows/identity]
+  verbs: [get]
