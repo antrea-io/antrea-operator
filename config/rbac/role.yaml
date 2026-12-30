@@ -193,19 +193,6 @@ rules:
   - delete
   - patch
 - apiGroups:
-  - observability.antrea.io
-  resources:
-  - flows
-  verbs:
-  - list
-  - watch
-- apiGroups:
-  - observability.antrea.io
-  resources:
-  - flows/identity
-  verbs:
-  - get
-- apiGroups:
   - crd.antrea.io
   resources:
   - traceflows
@@ -226,6 +213,19 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - observability.antrea.io
+  resources:
+  - flows
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - observability.antrea.io
+  resources:
+  - flows/identity
+  verbs:
+  - get
 - apiGroups:
   - operator.antrea.vmware.com
   resources:

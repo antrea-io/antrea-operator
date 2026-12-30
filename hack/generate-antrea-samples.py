@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import json
 import yaml
 
 
@@ -51,7 +52,13 @@ for f in args.yaml_files:
     for doc in docs:
         if doc and doc.get('kind') == 'ConfigMap' and doc.get('metadata', {}).get('name') == 'antrea-config':
             out['spec']['antreaAgentConfig'] = doc.get('data', {}).get('antrea-agent.conf', "")
-            out['spec']['antreaCNIConfig'] = doc.get('data', {}).get('antrea-cni.conflist', "")
+            cni_config = doc.get('data', {}).get('antrea-cni.conflist', "")
+            if platform == "openshift" and cni_config:
+                # OpenShift 5.0 requires CNI 1.1.0 for the Multus delegate.
+                conflist = json.loads(cni_config)
+                conflist['cniVersion'] = '1.1.0'
+                cni_config = json.dumps(conflist, indent=4)
+            out['spec']['antreaCNIConfig'] = cni_config
             out['spec']['antreaControllerConfig'] = doc.get('data', {}).get('antrea-controller.conf', "")
 
 print(yaml.dump(out, default_flow_style=False, allow_unicode=True))

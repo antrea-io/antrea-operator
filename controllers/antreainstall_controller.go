@@ -464,6 +464,8 @@ func (r *AntreaInstallReconciler) coreNamespace() string {
 // +kubebuilder:rbac:groups=crd.antrea.io,resources=flowexporterdestinations,verbs=get;list;watch
 // +kubebuilder:rbac:groups=crd.antrea.io,resources=flowexporterdestinations,verbs=create
 // +kubebuilder:rbac:groups=crd.antrea.io,resources=flowexporterdestinations,resourceNames=operator-flow-aggregator,verbs=patch;delete
+// +kubebuilder:rbac:groups=observability.antrea.io,resources=flows,verbs=list;watch
+// +kubebuilder:rbac:groups=observability.antrea.io,resources=flows/identity,verbs=get
 // +kubebuilder:rbac:groups=apps,resources=deployments;daemonsets,verbs=create;delete;get;list;patch;update;watch
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=create;delete;get;list;patch;update;watch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings;roles;rolebindings,verbs=create;delete;get;list;patch;update;watch

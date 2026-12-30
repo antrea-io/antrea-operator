@@ -394,7 +394,7 @@ spec:
       maxAge: 28
       # Compress enables gzip compression on rotated files.
       compress: true
-  antreaCNIConfig: |
+  antreaCNIConfig: |-
     {
         "cniVersion": "1.1.0",
         "name": "antrea",
@@ -404,16 +404,18 @@ spec:
                 "ipam": {
                     "type": "host-local"
                 }
-            }
-            ,
+            },
             {
                 "type": "portmap",
-                "capabilities": {"portMappings": true}
-            }
-            ,
+                "capabilities": {
+                    "portMappings": true
+                }
+            },
             {
                 "type": "bandwidth",
-                "capabilities": {"bandwidth": true}
+                "capabilities": {
+                    "bandwidth": true
+                }
             }
         ]
     }

@@ -48,6 +48,6 @@ for f in args.exact_role:
             raise ValueError("expected a ClusterRole in " + f)
         out["rules"].extend(role["rules"])
 
-print(yaml.dump(out))
+print(yaml.dump(out), end="")
 
 exit(0)

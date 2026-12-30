@@ -67,6 +67,7 @@ rules:
     - securitycontextconstraints
   verbs:
     - use
+    - patch
 - apiGroups: [""]
   resources: [secrets]
   verbs: [create]

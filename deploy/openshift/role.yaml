@@ -4,14 +4,6 @@ metadata:
   name: antrea-operator
 rules:
 - apiGroups:
-  - coordination.k8s.io
-  resources:
-  - leases
-  verbs:
-  - create
-  - get
-  - update
-- apiGroups:
   - ''
   resources:
   - configmaps
@@ -252,46 +244,6 @@ rules:
   - approve
   - sign
   - patch
-- apiGroups:
-  - config.openshift.io
-  resources:
-  - clusteroperators
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - config.openshift.io
-  resources:
-  - clusteroperators/status
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - config.openshift.io
-  resources:
-  - networks
-  verbs:
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - config.openshift.io
-  resources:
-  - networks/finalizers
-  verbs:
-  - get
-  - list
-  - patch
-  - update
-  - watch
 - apiGroups:
   - controlplane.antrea.io
   resources:
@@ -666,16 +618,6 @@ rules:
   - patch
   - update
 - apiGroups:
-  - operator.openshift.io
-  resources:
-  - networks
-  verbs:
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
   - policy.networking.k8s.io
   resources:
   - adminnetworkpolicies
@@ -741,13 +683,6 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - security.openshift.io
-  resources:
-  - securitycontextconstraints
-  verbs:
-  - use
-  - patch
 - apiGroups:
   - stats.antrea.io
   resources:
@@ -865,24 +800,119 @@ rules:
   - /serviceexternalip
   verbs:
   - get
-
-- apiGroups: [""]
-  resources: [secrets]
-  verbs: [create]
-- apiGroups: [""]
-  resources: [secrets]
-  resourceNames: [flow-aggregator-ca-tls, flow-aggregator-client-tls]
-  verbs: [get, list, watch, update, patch, delete]
-- apiGroups: [crd.antrea.io]
-  resources: [flowexporterdestinations]
-  verbs: [create, get, list, watch]
-- apiGroups: [crd.antrea.io]
-  resources: [flowexporterdestinations]
-  resourceNames: [operator-flow-aggregator]
-  verbs: [patch, delete]
-- apiGroups: [observability.antrea.io]
-  resources: [flows]
-  verbs: [list, watch]
-- apiGroups: [observability.antrea.io]
-  resources: [flows/identity]
-  verbs: [get]
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - create
+  - get
+  - update
+- apiGroups:
+  - config.openshift.io
+  resources:
+  - clusteroperators
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - config.openshift.io
+  resources:
+  - clusteroperators/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - config.openshift.io
+  resources:
+  - networks
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - config.openshift.io
+  resources:
+  - networks/finalizers
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - operator.openshift.io
+  resources:
+  - networks
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - security.openshift.io
+  resources:
+  - securitycontextconstraints
+  verbs:
+  - use
+  - patch
+- apiGroups:
+  - ''
+  resources:
+  - secrets
+  verbs:
+  - create
+- apiGroups:
+  - ''
+  resourceNames:
+  - flow-aggregator-ca-tls
+  - flow-aggregator-client-tls
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - crd.antrea.io
+  resources:
+  - flowexporterdestinations
+  verbs:
+  - create
+  - get
+  - list
+  - watch
+- apiGroups:
+  - crd.antrea.io
+  resourceNames:
+  - operator-flow-aggregator
+  resources:
+  - flowexporterdestinations
+  verbs:
+  - patch
+  - delete
+- apiGroups:
+  - observability.antrea.io
+  resources:
+  - flows
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - observability.antrea.io
+  resources:
+  - flows/identity
+  verbs:
+  - get
